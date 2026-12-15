@@ -96,17 +96,24 @@ bot or token is used.
 
 ## Integration points
 
-- #3 host bootstrap: construct the app with the host's `dataDir`,
-  `zaloBaseUrl`, Enconvo native adapters and log sink; mount
-  `handleOperatorRequest` on the private Local API surface and call
-  `confirmPendingOwnerInEnconvo` for operator confirmation. On host startup call
-  `restorePollingOnHostStartup` from the plugin lifecycle hook, and call
-  `app.close()` during shutdown.
-- #3 manifest owns the declaration of the encrypted password preference for
-  `bot_token`, the Local API route and the startup lifecycle hook. This module
-  does not change `package.json`.
+The plugin integration is implemented in `src/plugin/runtime.ts`, `src/api/operator.ts`,
+`src/api/confirm_owner.ts`, `src/api/on_api_server_started.ts`, `src/zalo_bot.ts`
+and `package.json`:
+
+- The `zalo_bot` command declares the encrypted password preference `bot_token`,
+  stored under `zalo_bot|zalo_bot`. `createZaloBotPluginRuntime` wires
+  `createEnconvoProtectedSettings` and `createEnconvoKvStateStore` into
+  `createZaloBotApp`. The default Zalo API base is the official
+  `https://bot-api.zaloplatforms.com`.
+- The private Local API route `zalo_bot/operator` mounts `handleOperatorRequest`
+  without starting `startOperatorServer`. `zalo_bot/confirm_owner` calls
+  `confirmPendingOwnerInEnconvo`, and `lifecycle.onApiServerStarted` calls
+  `restorePollingOnHostStartup` through `zalo_bot/on_api_server_started`.
+- The runtime is shared by the bundled route files through a `globalThis` slot
+  because Enconvo bundles each route separately in the Local API server process.
 - #5 and later intake: supply `onAuthorizedMessage` to consume verified owner
-  private messages. Unauthorized, group and pairing traffic does not call it.
+  private messages. Unauthorized, group and pairing traffic does not call it;
+  the plugin leaves the port unset until that intake exists.
 - Persistence: protected token lives in Enconvo preferences; pairing and owner
   state live encrypted in Enconvo KV; only the single-listener lease lives under
   `dataDir`.
@@ -116,8 +123,15 @@ bot or token is used.
 Run:
 
 ```sh
-timeout 60s node --test test/pairing-polling.test.ts
+npm test
 ```
+
+This runs `test/pairing-polling.test.ts`, `test/compatibility/*.test.ts` and
+`test/plugin-integration.test.ts`. The plugin integration suite drives the real
+route entrypoints (`operator`, `confirm_owner`, `on_api_server_started`) with
+Enconvo and Zalo doubles and covers protected token storage, invalid tokens,
+webhook and listener conflicts, single-use codes, group and impostor rejection,
+explicit confirmation, startup polling restore after restart and disconnect.
 
 The suite substitutes both external boundaries with local doubles: a local HTTP
 service double for Zalo and `FakeEnconvoNative` for the Enconvo SDK APIs. It
@@ -140,13 +154,14 @@ drives the real operator HTTP server and covers:
   without deleting or replacing the existing webhook.
 
 Live checks not performed in this ticket (no real Zalo, secrets, host changes or
-manifest changes):
+deployment):
 
 - Real official Zalo bot `getMe`, `getWebhookInfo` and `getUpdates` behavior
   against a real token and account limits.
-- The actual Enconvo host wiring owned by #3: password-preference declaration
-  for `bot_token`, Local API route mounting, real `Alert.show` dialog,
-  `KV`/`EncryptUtils`/`PreferenceManageUtils` behavior on the target host and
-  the real lifecycle hook restoring polling after a host restart.
+- The actual Enconvo host behavior of the installed plugin: real password
+  preference encryption and decryption in the Local API server process, real
+  `Alert.show` dialog, `KV`/`EncryptUtils`/`PreferenceManageUtils` behavior on
+  the target host and the real lifecycle hook restoring polling after a host
+  restart.
 - Real host process restart/listener recovery with the actual Enconvo plugin
   lifecycle and release-gate checks.
