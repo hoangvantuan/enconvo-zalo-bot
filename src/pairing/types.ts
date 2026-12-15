@@ -1,0 +1,81 @@
+/** Public types for the pairing and polling module. */
+
+export interface VerifiedBot {
+    id: string;
+    accountName: string;
+    accountType: string;
+    canJoinGroups: boolean;
+}
+
+export interface OwnerRecord {
+    userId: string;
+    displayName: string;
+    chatId: string;
+    pairedAt: number;
+}
+
+export interface PendingOwnerCandidate {
+    candidateId: string;
+    userId: string;
+    displayName: string;
+    chatId: string;
+    requestedAt: number;
+}
+
+export interface ActivePairingCode {
+    code: string;
+    expiresAt: number;
+}
+
+export interface NormalizedInboundMessage {
+    eventName: string;
+    messageId: string;
+    date: number;
+    from: { id: string; displayName: string; isBot: boolean };
+    chat: { id: string; type: string };
+    text: string | null;
+}
+
+export interface PersistedState {
+    version: 1;
+    bot: VerifiedBot | null;
+    owner: OwnerRecord | null;
+    pairing: ActivePairingCode | null;
+    pendingOwner: PendingOwnerCandidate | null;
+    usedCodeHashes: string[];
+    /** True while the operator expects polling to run, including across host restarts. */
+    pollingDesired: boolean;
+}
+
+export type LogEntry = {
+    level: "info" | "warn" | "error";
+    event: string;
+    fields?: Record<string, string | number | boolean | null>;
+};
+
+export type LogSink = (entry: LogEntry) => void;
+
+export interface ProtectedSettings {
+    getToken(): Promise<string | null>;
+    setToken(token: string): Promise<void>;
+    deleteToken(): Promise<void>;
+}
+
+export interface OperatorStatus {
+    bot: VerifiedBot | null;
+    tokenConfigured: boolean;
+    polling: {
+        running: boolean;
+        conflict: "webhook" | "listener" | null;
+        lastError: string | null;
+        processedUpdates: number;
+    };
+    pairing: ActivePairingCode | null;
+    pendingOwner: PendingOwnerCandidate | null;
+    owner: OwnerRecord | null;
+}
+
+export interface ZaloBotApp {
+    handleOperatorRequest(request: Request): Promise<Response>;
+    close(): Promise<void>;
+}
