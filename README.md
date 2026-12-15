@@ -21,6 +21,18 @@ A pass on the real target host still requires an operator run with an isolated t
 
 The compatibility report contains hashes and resolved target facts, never the synthetic code, answer text, raw session id or local file paths. The checkpoint holds the synthetic turn-1 code only while awaiting resume and clears it on pass or block.
 
+## Owner pairing and polling
+
+The plugin connects the #4 pairing module to the Enconvo plugin lifecycle without creating a separate service:
+
+- The **Zalo Bot** command owns the `bot_token` password preference under command key `zalo_bot|zalo_bot`. The token is verified with `getMe` before being stored encrypted and is never returned by status, restored state or logs.
+- Private Local API route `zalo_bot/operator` accepts `{ "action": ... }` with actions `status`, `token` (`{ action: "token", token }`), `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`, `pairing/confirm` (`candidateId`, `userId`), `pairing/reject` (`candidateId`) and `disconnect`.
+- Private Local API route `zalo_bot/confirm_owner` shows the pending Zalo identity through Enconvo `Alert.show` and persists the owner only on explicit confirm.
+- The `lifecycle.onApiServerStarted` hook calls `zalo_bot/on_api_server_started`, which restores polling only when the operator previously left polling running. A webhook or second-listener conflict is refused without replacing the webhook or running a second consumer.
+- Owner messages reach the downstream `onAuthorizedMessage` port only after the single-use private pairing code and explicit confirmation, for the confirmed owner's private chat. The plugin integration leaves that port unset until the conversation intake task is built, so no agent call is made from pre-activation traffic. Memory read and write remain off by default.
+
+The integration tests drive the built route entrypoints with local Enconvo and Zalo doubles; no real token, Zalo account, host restart or Cloud Points are used.
+
 ## Run
 
 The command **Check Host Compatibility** and the Local API route `zalo_bot/compatibility` accept the same JSON fields:
@@ -57,4 +69,10 @@ npm run typecheck
 npm run validate
 ```
 
-`npm run build` installs the plugin into the running Enconvo and reloads it; only run it when installing is intended.
+`npm test` runs the pairing suite, the compatibility suites and the plugin integration suite.
+
+`npm run build` installs the plugin into the running Enconvo and reloads it, so only run it when installing is intended. To verify a local build without touching the host, point `HOME` at a scratch directory and disable the Local API reload call:
+
+```sh
+HOME=/tmp/zalo-bot-build ENCONVO_LOCAL_API_BASE=http://127.0.0.1:42040 npm run build
+```

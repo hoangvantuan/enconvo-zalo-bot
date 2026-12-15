@@ -20,14 +20,35 @@
       "description": "Verify Enconvo Workspace, Project, Agent, tools, sources and Memory controls, then run correlated synthetic turns and report a redacted pass or blocked result.",
       "commandType": "command",
       "mode": "no-view"
+    },
+    {
+      "name": "zalo_bot",
+      "title": "Zalo Bot",
+      "description": "Show Zalo Bot pairing and polling status. Set the official Zalo Bot token in protected settings; operator actions use the private Local API route zalo_bot/operator.",
+      "commandType": "command",
+      "mode": "no-view",
+      "preferences": [
+        {
+          "name": "bot_token",
+          "type": "password",
+          "title": "Zalo Bot token",
+          "description": "Official Zalo Bot Platform token. Stored encrypted as an Enconvo password preference; never logged or shown in status."
+        }
+      ]
     }
   ],
+  "lifecycle": {
+    "onApiServerStarted": {
+      "type": "api",
+      "path": "zalo_bot/on_api_server_started"
+    }
+  },
   "scripts": {
     "build": "enconvo plugin build",
     "dev": "enconvo plugin build --dev",
     "validate": "enconvo plugin validate",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/compatibility/*.test.ts"
+    "test": "node --test test/*.test.ts test/compatibility/*.test.ts"
   },
   "dependencies": {
     "@enconvo/api": "latest"

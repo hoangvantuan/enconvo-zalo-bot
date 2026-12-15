@@ -1,0 +1,139 @@
+import os from "node:os";
+import path from "node:path";
+
+import {
+    confirmPendingOwnerInEnconvo,
+    createEnconvoKvStateStore,
+    createEnconvoProtectedSettings,
+    createZaloBotApp,
+    restorePollingOnHostStartup,
+    type EnconvoConfirmationOutcome,
+    type EnconvoNativeApi,
+    type LogSink,
+    type NormalizedInboundMessage,
+    type ZaloBotApp,
+} from "../pairing/index.ts";
+
+/** Official Zalo Bot Platform API base (https://bot.zapps.me/docs/apis/getMe/). */
+export const DEFAULT_ZALO_BOT_BASE_URL = "https://bot-api.zaloplatforms.com";
+
+export const ZALO_BOT_RUNTIME_SLOT = "__enconvo_zalo_bot_plugin_runtime__";
+
+export interface ZaloBotPluginRuntimeOptions {
+    /** Enconvo native adapters, or a service double in tests. */
+    native: EnconvoNativeApi;
+    zaloBaseUrl?: string;
+    /** Directory that holds only the single-listener lease file. */
+    dataDir: string;
+    logger?: LogSink;
+    onAuthorizedMessage?: (message: NormalizedInboundMessage) => void | Promise<void>;
+    fetchImpl?: typeof fetch;
+    now?: () => number;
+    pollTimeoutSeconds?: number;
+    retryDelayMs?: number;
+    idleDelayMs?: number;
+    pairingCodeTtlMs?: number;
+    requestTimeoutMs?: number;
+}
+
+export interface ZaloBotPluginRuntime {
+    app: ZaloBotApp;
+    /** Restores polling on the Enconvo plugin startup lifecycle hook. */
+    restorePollingOnStartup(): Promise<Response>;
+    /** Shows the pending identity in Enconvo and confirms only on explicit confirm. */
+    confirmPendingOwner(): Promise<EnconvoConfirmationOutcome>;
+    /** Stops polling and releases the single-listener lease. */
+    close(): Promise<void>;
+}
+
+type RuntimeSlot = {
+    runtime?: ZaloBotPluginRuntime | null;
+    pending?: Promise<ZaloBotPluginRuntime>;
+};
+
+function runtimeSlot(): RuntimeSlot {
+    const store = globalThis as Record<string, unknown>;
+    const existing = store[ZALO_BOT_RUNTIME_SLOT];
+    if (existing && typeof existing === "object") return existing as RuntimeSlot;
+    const slot: RuntimeSlot = {};
+    store[ZALO_BOT_RUNTIME_SLOT] = slot;
+    return slot;
+}
+
+/** Default lease directory used by the plugin server process. */
+export function resolveZaloBotPairingDataDir(homeDir = os.homedir()): string {
+    return path.join(homeDir, ".config", "enconvo", ".support", "zalo_bot", "pairing");
+}
+
+/**
+ * Builds the plugin runtime from the protected bot_token preference, the
+ * encrypted Enconvo KV state, the Zalo API and the Enconvo Alert API.
+ * No separate HTTP server or companion service is created.
+ */
+export async function createZaloBotPluginRuntime(
+    options: ZaloBotPluginRuntimeOptions,
+): Promise<ZaloBotPluginRuntime> {
+    const protectedSettings = createEnconvoProtectedSettings(options.native);
+    const stateStore = createEnconvoKvStateStore(options.native);
+    const app = await createZaloBotApp({
+        zaloBaseUrl: options.zaloBaseUrl ?? DEFAULT_ZALO_BOT_BASE_URL,
+        dataDir: options.dataDir,
+        protectedSettings,
+        stateStore,
+        logger: options.logger,
+        onAuthorizedMessage: options.onAuthorizedMessage,
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+        pollTimeoutSeconds: options.pollTimeoutSeconds,
+        retryDelayMs: options.retryDelayMs,
+        idleDelayMs: options.idleDelayMs,
+        pairingCodeTtlMs: options.pairingCodeTtlMs,
+        requestTimeoutMs: options.requestTimeoutMs,
+    });
+    return {
+        app,
+        restorePollingOnStartup: () => restorePollingOnHostStartup(app),
+        confirmPendingOwner: () => confirmPendingOwnerInEnconvo(app, options.native.Alert),
+        close: () => app.close(),
+    };
+}
+
+/**
+ * Installs the process-wide runtime shared by the bundled Local API routes.
+ * Production leaves it unset so the first route call builds it from the real
+ * Enconvo SDK; tests install a runtime built with service doubles.
+ */
+export function setZaloBotPluginRuntime(runtime: ZaloBotPluginRuntime | null): void {
+    const slot = runtimeSlot();
+    slot.runtime = runtime;
+    slot.pending = undefined;
+}
+
+async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
+    const sdk = await import("@enconvo/api");
+    const native = {
+        CommandManageUtils: sdk.CommandManageUtils,
+        PreferenceManageUtils: sdk.PreferenceManageUtils,
+        KV: sdk.KV,
+        EncryptUtils: sdk.EncryptUtils,
+        Alert: sdk.Alert,
+    } as unknown as EnconvoNativeApi;
+    return createZaloBotPluginRuntime({
+        native,
+        zaloBaseUrl: DEFAULT_ZALO_BOT_BASE_URL,
+        dataDir: resolveZaloBotPairingDataDir(),
+    });
+}
+
+/** Returns the runtime shared by the plugin's private Local API routes. */
+export async function getZaloBotPluginRuntime(): Promise<ZaloBotPluginRuntime> {
+    const slot = runtimeSlot();
+    if (slot.runtime) return slot.runtime;
+    if (!slot.pending) {
+        slot.pending = createDefaultRuntime().catch((error) => {
+            if (slot.pending) slot.pending = undefined;
+            throw error;
+        });
+    }
+    return slot.pending;
+}
