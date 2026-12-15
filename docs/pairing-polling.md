@@ -118,6 +118,21 @@ and `package.json`:
   state live encrypted in Enconvo KV; only the single-listener lease lives under
   `dataDir`.
 
+## Enconvo SDK worker context
+
+The installed `@enconvo/api` in the Enconvo 2.5.12 host seals secrets through
+`EncryptUtils` / `PreferenceManageUtils` and routes `KV` and `Alert` through
+`Commander`, which requires `worker_threads` `workerData.callId` and
+`parentPort`. Enconvo runs its Local API server as the `api|local_server`
+worker, and its route loader evaluates API route files with
+`vm.runInThisContext` inside that worker. Routes therefore have the worker
+channel available, but `vm.runInThisContext` rejects dynamic `import()` without
+an import callback. The plugin route bundle statically imports `@enconvo/api`
+so it resolves through the route loader's `require`; `createDefaultRuntime`
+also verifies the worker context and the required SDK methods before using the
+token, KV or Alert boundaries, and fails closed when either is missing. No
+separate server or command-worker bounce is used.
+
 ## Test evidence
 
 Run:
@@ -126,12 +141,18 @@ Run:
 npm test
 ```
 
-This runs `test/pairing-polling.test.ts`, `test/compatibility/*.test.ts` and
-`test/plugin-integration.test.ts`. The plugin integration suite drives the real
-route entrypoints (`operator`, `confirm_owner`, `on_api_server_started`) with
-Enconvo and Zalo doubles and covers protected token storage, invalid tokens,
-webhook and listener conflicts, single-use codes, group and impostor rejection,
-explicit confirmation, startup polling restore after restart and disconnect.
+This runs `test/pairing-polling.test.ts`, `test/sdk-context.test.ts`,
+`test/compatibility/*.test.ts` and `test/plugin-integration.test.ts`. The SDK
+context suite builds isolated route bundles and loads them through the installed
+SDK `Router` in a worker with the `api|local_server` `workerData` and a
+`parentPort` native-channel double; it verifies token sealing, KV, Alert
+confirmation and lifecycle restore across a worker restart. It also proves the
+routes fail closed when run without the Enconvo worker context. The plugin
+integration suite drives the real route entrypoints (`operator`,
+`confirm_owner`, `on_api_server_started`) with Enconvo and Zalo doubles and
+covers protected token storage, invalid tokens, webhook and listener conflicts,
+single-use codes, group and impostor rejection, explicit confirmation, startup
+polling restore after restart and disconnect.
 
 The suite substitutes both external boundaries with local doubles: a local HTTP
 service double for Zalo and `FakeEnconvoNative` for the Enconvo SDK APIs. It

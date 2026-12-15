@@ -1,5 +1,14 @@
 import os from "node:os";
 import path from "node:path";
+import { parentPort, workerData } from "node:worker_threads";
+
+import {
+    Alert,
+    CommandManageUtils,
+    EncryptUtils,
+    KV,
+    PreferenceManageUtils,
+} from "@enconvo/api";
 
 import {
     confirmPendingOwnerInEnconvo,
@@ -109,17 +118,40 @@ export function setZaloBotPluginRuntime(runtime: ZaloBotPluginRuntime | null): v
     slot.pending = undefined;
 }
 
-async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
-    const sdk = await import("@enconvo/api");
+function requireEnconvoWorkerContext(): void {
+    const callId = (workerData as { callId?: unknown } | null | undefined)?.callId;
+    if (!parentPort || typeof callId !== "string" || callId.trim() === "") {
+        throw new Error("enconvo_worker_context_required");
+    }
+}
+
+function nativeSdk(): EnconvoNativeApi {
     const native = {
-        CommandManageUtils: sdk.CommandManageUtils,
-        PreferenceManageUtils: sdk.PreferenceManageUtils,
-        KV: sdk.KV,
-        EncryptUtils: sdk.EncryptUtils,
-        Alert: sdk.Alert,
+        CommandManageUtils,
+        PreferenceManageUtils,
+        KV,
+        EncryptUtils,
+        Alert,
     } as unknown as EnconvoNativeApi;
+    const supported =
+        typeof native.CommandManageUtils?.loadCommandConfig === "function" &&
+        typeof native.PreferenceManageUtils?.updatePreference === "function" &&
+        typeof native.PreferenceManageUtils?.removePreferenceKeys === "function" &&
+        typeof native.KV?.get === "function" &&
+        typeof native.KV?.set === "function" &&
+        typeof native.EncryptUtils?.encrypt === "function" &&
+        typeof native.EncryptUtils?.decrypt === "function" &&
+        typeof native.Alert?.show === "function";
+    if (!supported) {
+        throw new Error("enconvo_sdk_unsupported");
+    }
+    return native;
+}
+
+async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
+    requireEnconvoWorkerContext();
     return createZaloBotPluginRuntime({
-        native,
+        native: nativeSdk(),
         zaloBaseUrl: DEFAULT_ZALO_BOT_BASE_URL,
         dataDir: resolveZaloBotPairingDataDir(),
     });

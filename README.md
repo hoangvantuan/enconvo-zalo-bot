@@ -69,7 +69,7 @@ npm run typecheck
 npm run validate
 ```
 
-`npm test` runs the pairing suite, the compatibility suites and the plugin integration suite.
+`npm test` runs the pairing suite, the SDK route-context suite, the compatibility suites and the plugin integration suite.
 
 `npm run build` installs the plugin into the running Enconvo and reloads it, so only run it when installing is intended. To verify a local build without touching the host, point `HOME` at a scratch directory and disable the Local API reload call:
 
