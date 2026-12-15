@@ -1,0 +1,556 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import type { HostClient } from "../compatibility/types.ts";
+import type { AuthorizedMessageContext, NormalizedInboundMessage } from "../pairing/types.ts";
+import type {
+    BindingPermissions,
+    BindingSetInput,
+    BindingSetResult,
+    BindingStore,
+    ConversationBinding,
+    ConversationBlocker,
+    ConversationOutcome,
+} from "./types.ts";
+
+export interface ConversationServiceOptions {
+    host: HostClient;
+    store: BindingStore;
+    now?: () => number;
+    createId?: () => string;
+}
+
+interface ResolvedIsolation {
+    workspaceId: string;
+    projectTitle: string;
+    agentKey: string;
+    extensionName: string;
+    commandName: string;
+    permissions: BindingPermissions;
+}
+
+type IsolationResult =
+    | { ok: true; value: ResolvedIsolation }
+    | { ok: false; blocker: ConversationBlocker };
+
+const READ_MEMORY_KEY = "enable_memory";
+const WRITE_MEMORY_KEY = "memory_write";
+
+function isRecord(value: unknown): value is Record<string, any> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapValue(value: unknown): unknown {
+    if (isRecord(value) && "value" in value) return value.value;
+    return value;
+}
+
+function toBoolean(value: unknown): boolean {
+    if (value === true || value === "true") return true;
+    if (value === false || value === "false" || value === undefined || value === null) return false;
+    return Boolean(value);
+}
+
+function toBooleanStrict(value: unknown): boolean | null {
+    if (value === true || value === "true") return true;
+    if (value === false || value === "false") return false;
+    return null;
+}
+
+function toStringArray(value: unknown): string[] {
+    const unwrapped = unwrapValue(value);
+    if (!Array.isArray(unwrapped)) return [];
+    return unwrapped.filter((entry): entry is string => typeof entry === "string");
+}
+
+function stableValue(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(stableValue);
+    if (!isRecord(value)) return value;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) out[key] = stableValue(value[key]);
+    return out;
+}
+
+function sha256(value: string): string {
+    return createHash("sha256").update(value).digest("hex");
+}
+
+function samePermissions(left: BindingPermissions, right: BindingPermissions): boolean {
+    return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function blocker(code: string, detail: string): ConversationBlocker {
+    return { code, detail };
+}
+
+async function resolveIsolation(
+    host: HostClient,
+    expected: { workspaceId?: string; projectId: string; agentKey: string },
+): Promise<IsolationResult> {
+    // Workspace: resolve current only and reject an explicit mismatch, never fall back.
+    let workspaceResponse: unknown;
+    try {
+        workspaceResponse = await host.call("enconvo/workspaces/index", {});
+    } catch {
+        return { ok: false, blocker: blocker("workspace_unresolved", "The host did not answer the Workspace lookup.") };
+    }
+    const currentWorkspace =
+        isRecord(workspaceResponse) && typeof workspaceResponse.current === "string"
+            ? workspaceResponse.current.trim()
+            : "";
+    if (!currentWorkspace) {
+        return { ok: false, blocker: blocker("workspace_unresolved", "The host did not resolve a Workspace id.") };
+    }
+    if (expected.workspaceId !== undefined && currentWorkspace !== expected.workspaceId) {
+        return {
+            ok: false,
+            blocker: blocker("workspace_mismatch", "The current Workspace does not match the bound Workspace."),
+        };
+    }
+
+    // Project: require the exact bound Project, not the active UI Project.
+    let projectResponse: unknown;
+    try {
+        projectResponse = await host.call("search/project/list", {});
+    } catch {
+        return { ok: false, blocker: blocker("project_unresolved", "The host did not answer the Project lookup.") };
+    }
+    const projects =
+        isRecord(projectResponse) && Array.isArray(projectResponse.projects)
+            ? projectResponse.projects.filter(isRecord)
+            : [];
+    const project = projects.find((entry) => entry.id === expected.projectId);
+    if (!project || project.exists === false) {
+        return {
+            ok: false,
+            blocker: blocker("project_unresolved", "The bound Project was not found; no fallback was used."),
+        };
+    }
+    if (project.archivedAt !== null && project.archivedAt !== undefined && project.archivedAt !== 0) {
+        return { ok: false, blocker: blocker("project_archived", "The bound Project is archived.") };
+    }
+
+    // Agent configuration and separate Memory controls.
+    const agentMatch = /^([^|]+)\|([^|]+)$/.exec(expected.agentKey);
+    if (!agentMatch) {
+        return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
+    }
+    const extensionName = agentMatch[1]!;
+    const commandName = agentMatch[2]!;
+    let configResponse: unknown;
+    let preferencesResponse: unknown;
+    try {
+        configResponse = await host.call("enconvo/get_command_config", { commandKey: expected.agentKey });
+        preferencesResponse = await host.call("config/preferences", { commandKey: expected.agentKey });
+    } catch {
+        return { ok: false, blocker: blocker("agent_unresolved", "The host did not return the bound Agent settings.") };
+    }
+    if (!isRecord(configResponse)) {
+        return { ok: false, blocker: blocker("agent_unresolved", "The host returned no settings for the bound Agent.") };
+    }
+    if (
+        (typeof configResponse.extensionName === "string" &&
+            configResponse.extensionName.length > 0 &&
+            configResponse.extensionName !== extensionName) ||
+        (typeof configResponse.commandName === "string" &&
+            configResponse.commandName.length > 0 &&
+            configResponse.commandName !== commandName)
+    ) {
+        return { ok: false, blocker: blocker("agent_unresolved", "The Agent settings name a different command.") };
+    }
+
+    const preferences =
+        isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
+            ? preferencesResponse.preferences.filter(isRecord)
+            : [];
+    const hasReadControl = preferences.some((pref) => pref.name === READ_MEMORY_KEY);
+    const hasWriteControl = preferences.some((pref) => pref.name === WRITE_MEMORY_KEY);
+    if (!hasReadControl || !hasWriteControl) {
+        return {
+            ok: false,
+            blocker: blocker(
+                "memory_controls_unsupported",
+                "The host does not expose separate Memory read and write controls.",
+            ),
+        };
+    }
+    const effectiveRead = toBooleanStrict(unwrapValue(configResponse[READ_MEMORY_KEY]));
+    const effectiveWrite = toBooleanStrict(unwrapValue(configResponse[WRITE_MEMORY_KEY]));
+    if (effectiveRead === null || effectiveWrite === null) {
+        return {
+            ok: false,
+            blocker: blocker("memory_controls_mismatch", "Memory read/write values could not be read as booleans."),
+        };
+    }
+    if (effectiveRead !== false || effectiveWrite !== false) {
+        return {
+            ok: false,
+            blocker: blocker(
+                "memory_policy_not_disabled",
+                "Memory read and write must both be disabled before this binding may run.",
+            ),
+        };
+    }
+
+    const rawTools = unwrapValue(configResponse.tool_access);
+    const toolPolicy: Record<string, unknown> = isRecord(rawTools) ? { ...rawTools } : { mode: "auto" };
+    const toolsMode = typeof toolPolicy.mode === "string" && toolPolicy.mode.trim() ? toolPolicy.mode.trim() : "auto";
+    const kbScopeRaw = unwrapValue(configResponse.kb_scope);
+    const permissions: BindingPermissions = {
+        memory: { read: false, write: false },
+        toolsMode,
+        toolsPolicyHash: sha256(JSON.stringify(stableValue(toolPolicy))),
+        sources: {
+            kbScope: typeof kbScopeRaw === "string" && kbScopeRaw.trim() ? kbScopeRaw.trim() : "all",
+            attachedKnowledgeBases: toStringArray(configResponse.attached_knowledge_base),
+            usedKnowledgeBases: toStringArray(configResponse.used_knowledge_bases),
+            forceUseKb: toBoolean(unwrapValue(configResponse.force_use_kb)),
+            webOnMiss: toBoolean(unwrapValue(configResponse.kb_web_on_miss)),
+        },
+    };
+
+    return {
+        ok: true,
+        value: {
+            workspaceId: currentWorkspace,
+            projectTitle: typeof project.title === "string" ? project.title : expected.projectId,
+            agentKey: expected.agentKey,
+            extensionName,
+            commandName,
+            permissions,
+        },
+    };
+}
+
+export class ConversationService {
+    private readonly host: HostClient;
+    private readonly store: BindingStore;
+    private readonly now: () => number;
+    private readonly createId: () => string;
+    private readonly locks = new Map<string, Promise<void>>();
+
+    constructor(options: ConversationServiceOptions) {
+        this.host = options.host;
+        this.store = options.store;
+        this.now = options.now ?? Date.now;
+        this.createId = options.createId ?? randomUUID;
+    }
+
+    private serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
+        const previous = this.locks.get(key) ?? Promise.resolve();
+        const run = previous.then(work, work);
+        const tail = run.then(
+            () => undefined,
+            () => undefined,
+        );
+        this.locks.set(key, tail);
+        return run.finally(() => {
+            if (this.locks.get(key) === tail) this.locks.delete(key);
+        });
+    }
+
+    async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
+        const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+        const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+        const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
+        const agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
+        const workspaceId =
+            typeof input.workspaceId === "string" && input.workspaceId.trim() ? input.workspaceId.trim() : undefined;
+        if (!botId) return { ok: false, blocker: blocker("bot_id_required", "A verified bot id is required.") };
+        if (!chatId) return { ok: false, blocker: blocker("chat_id_required", "A chat id is required.") };
+        if (!projectId) return { ok: false, blocker: blocker("project_id_required", "A Project id is required.") };
+        if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
+            return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
+        }
+        const requestedChatType = input.chatType === undefined ? "PRIVATE" : input.chatType;
+        if (requestedChatType === "GROUP") {
+            return {
+                ok: false,
+                blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+            };
+        }
+        if (requestedChatType !== "PRIVATE") {
+            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private chat bindings are enabled.") };
+        }
+
+        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+            const isolation = await resolveIsolation(this.host, { workspaceId, projectId, agentKey });
+            if (!isolation.ok) {
+                // Workspace, Project, Agent, permissions or Memory evidence failed; no Binding is saved.
+                return { ok: false, blocker: isolation.blocker };
+            }
+            const resolved = isolation.value;
+            let bindings: ConversationBinding[];
+            try {
+                bindings = await this.store.load(botId);
+            } catch {
+                return {
+                    ok: false,
+                    blocker: blocker("binding_store_unavailable", "Stored bindings could not be read."),
+                };
+            }
+            const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
+            const now = this.now();
+            const targetChanged = !existing || existing.projectId !== projectId || existing.agentKey !== agentKey || existing.workspaceId !== resolved.workspaceId;
+            const binding: ConversationBinding = {
+                schemaVersion: 1,
+                botId,
+                chatId,
+                chatType: "PRIVATE",
+                workspaceId: resolved.workspaceId,
+                projectId,
+                agentKey,
+                permissions: resolved.permissions,
+                revision: existing ? (targetChanged ? existing.revision + 1 : existing.revision) : 1,
+                generation: existing ? (targetChanged ? existing.generation + 1 : existing.generation) : 1,
+                hostSessionId: existing && !targetChanged ? existing.hostSessionId : null,
+                createdAt: existing ? existing.createdAt : now,
+                updatedAt: now,
+            };
+            const next = existing
+                ? bindings.map((entry) =>
+                      entry.botId === botId && entry.chatId === chatId ? binding : entry,
+                  )
+                : [...bindings, binding];
+            try {
+                await this.store.save(botId, next);
+            } catch {
+                return {
+                    ok: false,
+                    blocker: blocker("binding_store_unavailable", "The binding could not be stored."),
+                };
+            }
+            return { ok: true, binding };
+        });
+    }
+
+    async getBinding(botId: string, chatId: string): Promise<ConversationBinding | null> {
+        if (!botId || !chatId) return null;
+        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+            try {
+                const bindings = await this.store.load(botId);
+                return bindings.find((entry) => entry.botId === botId && entry.chatId === chatId) ?? null;
+            } catch {
+                return null;
+            }
+        });
+    }
+
+    async listBindings(botId: string): Promise<ConversationBinding[]> {
+        if (!botId.trim()) return [];
+        try {
+            return await this.store.load(botId);
+        } catch {
+            return [];
+        }
+    }
+
+    async removeBinding(botId: string, chatId: string): Promise<boolean> {
+        if (!botId.trim() || !chatId.trim()) return false;
+        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+            try {
+                const bindings = await this.store.load(botId);
+                const next = bindings.filter((entry) => !(entry.botId === botId && entry.chatId === chatId));
+                if (next.length === bindings.length) return false;
+                await this.store.save(botId, next);
+                return true;
+            } catch {
+                return false;
+            }
+        });
+    }
+
+    async handleMessage(
+        message: NormalizedInboundMessage,
+        context: AuthorizedMessageContext,
+    ): Promise<ConversationOutcome> {
+        const botId = typeof context.botId === "string" ? context.botId.trim() : "";
+        const chatId = typeof message.chat?.id === "string" ? message.chat.id : "";
+        const blocked = (code: string, detail: string, agentCalled = false): ConversationOutcome => ({
+            status: "blocked",
+            botId,
+            chatId,
+            blocker: blocker(code, detail),
+            agentCalled,
+        });
+
+        if (!context.owner || message.from?.isBot === true || message.from?.id !== context.owner.userId) {
+            return blocked("not_owner", "Only the verified Bot owner may invoke the Agent.");
+        }
+        if (message.chat?.type !== "PRIVATE") {
+            return blocked("chat_not_allowed", "Only authorized private chats are enabled; Groups stay off.");
+        }
+        if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
+        if (!chatId) return blocked("chat_id_required", "A chat id is required.");
+
+        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+            let bindings: ConversationBinding[];
+            try {
+                bindings = await this.store.load(botId);
+            } catch {
+                return blocked("binding_store_unavailable", "Stored bindings could not be read.");
+            }
+            const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
+            if (!binding) {
+                return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
+            }
+            if (
+                binding.hostSessionId &&
+                bindings.some(
+                    (entry) =>
+                        !(entry.botId === botId && entry.chatId === chatId) &&
+                        entry.hostSessionId === binding.hostSessionId,
+                )
+            ) {
+                return blocked(
+                    "session_isolation_unproven",
+                    "The bound host session is shared with another conversation Binding.",
+                );
+            }
+
+            const isolation = await resolveIsolation(this.host, {
+                workspaceId: binding.workspaceId,
+                projectId: binding.projectId,
+                agentKey: binding.agentKey,
+            });
+            if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
+            if (!samePermissions(isolation.value.permissions, binding.permissions)) {
+                return blocked(
+                    "permissions_changed",
+                    "The Agent's permissions changed since the Binding was verified; revalidate the Binding.",
+                );
+            }
+
+            let hostSessionId = binding.hostSessionId;
+            let bindingsToSave: ConversationBinding[] | null = null;
+            if (hostSessionId) {
+                let stored: unknown;
+                try {
+                    stored = await this.host.call("search/get_chat_session", { sessionId: hostSessionId });
+                } catch {
+                    stored = null;
+                }
+                if (!isRecord(stored)) {
+                    return blocked("session_lost", "The bound host session was not found; no replacement was created.");
+                }
+                if (!this.sessionMatches(stored, binding, hostSessionId)) {
+                    return blocked(
+                        "session_isolation_unproven",
+                        "The host session placement or Agent no longer matches this Binding.",
+                    );
+                }
+            } else {
+                const sessionId = this.createId();
+                if (bindings.some((entry) => entry.hostSessionId === sessionId)) {
+                    return blocked(
+                        "session_isolation_unproven",
+                        "The new host session id is already bound to another conversation.",
+                    );
+                }
+                let createResponse: unknown;
+                try {
+                    createResponse = await this.host.call("search/create_chat_session", {
+                        sessionId,
+                        extensionName: isolation.value.extensionName,
+                        commandName: isolation.value.commandName,
+                        title: `Zalo Bot: ${botId} / ${chatId}`,
+                        status: "idle",
+                        projectId: binding.projectId,
+                    });
+                } catch {
+                    createResponse = null;
+                }
+                if (
+                    !isRecord(createResponse) ||
+                    createResponse.projectId !== binding.projectId ||
+                    !this.commandMatches(createResponse, isolation.value)
+                ) {
+                    return blocked(
+                        "session_placement_mismatch",
+                        "The host did not confirm the new session was placed in the bound Project for the bound Agent.",
+                    );
+                }
+                let stored: unknown;
+                try {
+                    stored = await this.host.call("search/get_chat_session", { sessionId });
+                } catch {
+                    stored = null;
+                }
+                if (!isRecord(stored)) {
+                    return blocked("session_lost", "The new host session could not be read back for verification.");
+                }
+                if (!this.sessionMatches(stored, binding, sessionId)) {
+                    return blocked(
+                        "session_placement_mismatch",
+                        "The host stored the new session in a different Project or Agent than the Binding.",
+                    );
+                }
+                hostSessionId = sessionId;
+                const updated: ConversationBinding = { ...binding, hostSessionId, updatedAt: this.now() };
+                bindingsToSave = bindings.map((entry) =>
+                    entry.botId === botId && entry.chatId === chatId ? updated : entry,
+                );
+            }
+
+            let callResponse: unknown;
+            try {
+                callResponse = await this.host.call("agent/call", {
+                    sessionId: hostSessionId,
+                    message: message.text ?? "",
+                });
+            } catch {
+                callResponse = null;
+            }
+            if (!isRecord(callResponse)) {
+                return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+            }
+            if (callResponse.agent !== binding.agentKey) {
+                return blocked("agent_identity_mismatch", "The correlated answer came from a different Agent.", true);
+            }
+            if (typeof callResponse.error === "string" && callResponse.error.trim()) {
+                return blocked("agent_turn_failed", "The Agent turn returned an error.", true);
+            }
+            if (callResponse.status !== "done") {
+                return blocked("agent_turn_incomplete", "The Agent turn did not finish with done status.", true);
+            }
+            if (callResponse.question !== undefined && callResponse.question !== null) {
+                return blocked("agent_turn_question", "The Agent asked a question instead of completing the turn.", true);
+            }
+            if (typeof callResponse.answer !== "string") {
+                return blocked("agent_turn_failed", "The Agent response did not contain an answer.", true);
+            }
+
+            if (bindingsToSave) {
+                try {
+                    await this.store.save(botId, bindingsToSave);
+                } catch {
+                    return blocked("binding_store_unavailable", "The verified host session could not be recorded.", false);
+                }
+            }
+            return {
+                status: "completed",
+                botId,
+                chatId,
+                projectId: binding.projectId,
+                agentKey: binding.agentKey,
+                hostSessionId,
+                answer: callResponse.answer,
+            };
+        });
+    }
+
+    private commandMatches(
+        session: Record<string, any>,
+        expected: { extensionName: string; commandName: string },
+    ): boolean {
+        if (typeof session.extensionName !== "string" || typeof session.commandName !== "string") return false;
+        return session.extensionName === expected.extensionName && session.commandName === expected.commandName;
+    }
+
+    private sessionMatches(session: Record<string, any>, binding: ConversationBinding, sessionId: string): boolean {
+        const storedSessionId = typeof session.sessionId === "string" ? session.sessionId : typeof session.id === "string" ? session.id : "";
+        if (storedSessionId !== sessionId) return false;
+        if (session.projectId !== binding.projectId) return false;
+        const agentKey = `${String(session.extensionName ?? "")}|${String(session.commandName ?? "")}`;
+        return agentKey === binding.agentKey;
+    }
+}

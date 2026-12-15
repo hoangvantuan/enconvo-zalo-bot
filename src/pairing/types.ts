@@ -36,6 +36,17 @@ export interface NormalizedInboundMessage {
     text: string | null;
 }
 
+export interface AuthorizedMessageContext {
+    botId: string;
+    bot: VerifiedBot | null;
+    owner: OwnerRecord | null;
+}
+
+export type AuthorizedMessageHandler = (
+    message: NormalizedInboundMessage,
+    context: AuthorizedMessageContext,
+) => void | Promise<void>;
+
 export interface PersistedState {
     version: 1;
     bot: VerifiedBot | null;

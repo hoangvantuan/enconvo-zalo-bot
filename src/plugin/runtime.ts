@@ -10,18 +10,17 @@ import {
     PreferenceManageUtils,
 } from "@enconvo/api";
 
-import {
-    confirmPendingOwnerInEnconvo,
-    createEnconvoKvStateStore,
-    createEnconvoProtectedSettings,
-    createZaloBotApp,
-    restorePollingOnHostStartup,
-    type EnconvoConfirmationOutcome,
-    type EnconvoNativeApi,
-    type LogSink,
-    type NormalizedInboundMessage,
-    type ZaloBotApp,
+import { createWorkerHostClient } from "../compatibility/enconvo-runtime.ts";
+import type { HostClient } from "../compatibility/types.ts";
+import type { ConversationOutcome } from "../conversations/index.ts";
+import type {
+    AuthorizedMessageHandler,
+    EnconvoConfirmationOutcome,
+    EnconvoNativeApi,
+    LogSink,
+    ZaloBotApp,
 } from "../pairing/index.ts";
+import { createZaloBotMultiRuntime } from "../pairing/multi-bot.ts";
 
 /** Official Zalo Bot Platform API base (https://bot.zapps.me/docs/apis/getMe/). */
 export const DEFAULT_ZALO_BOT_BASE_URL = "https://bot-api.zaloplatforms.com";
@@ -32,10 +31,13 @@ export interface ZaloBotPluginRuntimeOptions {
     /** Enconvo native adapters, or a service double in tests. */
     native: EnconvoNativeApi;
     zaloBaseUrl?: string;
-    /** Directory that holds only the single-listener lease file. */
+    /** Directory that holds only the per-bot listener lease files. */
     dataDir: string;
     logger?: LogSink;
-    onAuthorizedMessage?: (message: NormalizedInboundMessage) => void | Promise<void>;
+    onAuthorizedMessage?: AuthorizedMessageHandler;
+    onConversationOutcome?: (outcome: ConversationOutcome) => void;
+    /** Native Enconvo Local API client for conversation Bindings; service double in tests. */
+    host?: HostClient;
     fetchImpl?: typeof fetch;
     now?: () => number;
     pollTimeoutSeconds?: number;
@@ -47,11 +49,11 @@ export interface ZaloBotPluginRuntimeOptions {
 
 export interface ZaloBotPluginRuntime {
     app: ZaloBotApp;
-    /** Restores polling on the Enconvo plugin startup lifecycle hook. */
+    /** Restores polling on the Enconvo plugin startup lifecycle hook, per bot. */
     restorePollingOnStartup(): Promise<Response>;
-    /** Shows the pending identity in Enconvo and confirms only on explicit confirm. */
-    confirmPendingOwner(): Promise<EnconvoConfirmationOutcome>;
-    /** Stops polling and releases the single-listener lease. */
+    /** Shows the pending identity in Enconvo for the selected bot and confirms only on explicit confirm. */
+    confirmPendingOwner(botId?: string): Promise<EnconvoConfirmationOutcome>;
+    /** Stops polling and releases every listener lease held by this runtime. */
     close(): Promise<void>;
 }
 
@@ -75,22 +77,21 @@ export function resolveZaloBotPairingDataDir(homeDir = os.homedir()): string {
 }
 
 /**
- * Builds the plugin runtime from the protected bot_token preference, the
+ * Builds the multi-bot plugin runtime from per-bot protected token slots, the
  * encrypted Enconvo KV state, the Zalo API and the Enconvo Alert API.
  * No separate HTTP server or companion service is created.
  */
 export async function createZaloBotPluginRuntime(
     options: ZaloBotPluginRuntimeOptions,
 ): Promise<ZaloBotPluginRuntime> {
-    const protectedSettings = createEnconvoProtectedSettings(options.native);
-    const stateStore = createEnconvoKvStateStore(options.native);
-    const app = await createZaloBotApp({
+    const multi = await createZaloBotMultiRuntime({
+        native: options.native,
         zaloBaseUrl: options.zaloBaseUrl ?? DEFAULT_ZALO_BOT_BASE_URL,
         dataDir: options.dataDir,
-        protectedSettings,
-        stateStore,
         logger: options.logger,
         onAuthorizedMessage: options.onAuthorizedMessage,
+        onConversationOutcome: options.onConversationOutcome,
+        host: options.host,
         fetchImpl: options.fetchImpl,
         now: options.now,
         pollTimeoutSeconds: options.pollTimeoutSeconds,
@@ -99,11 +100,15 @@ export async function createZaloBotPluginRuntime(
         pairingCodeTtlMs: options.pairingCodeTtlMs,
         requestTimeoutMs: options.requestTimeoutMs,
     });
+    const app: ZaloBotApp = {
+        handleOperatorRequest: (request) => multi.handleOperatorRequest(request),
+        close: () => multi.close(),
+    };
     return {
         app,
-        restorePollingOnStartup: () => restorePollingOnHostStartup(app),
-        confirmPendingOwner: () => confirmPendingOwnerInEnconvo(app, options.native.Alert),
-        close: () => app.close(),
+        restorePollingOnStartup: () => multi.restorePollingOnStartup(),
+        confirmPendingOwner: (botId?: string) => multi.confirmPendingOwner(botId),
+        close: () => multi.close(),
     };
 }
 
@@ -154,6 +159,7 @@ async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
         native: nativeSdk(),
         zaloBaseUrl: DEFAULT_ZALO_BOT_BASE_URL,
         dataDir: resolveZaloBotPairingDataDir(),
+        host: createWorkerHostClient(),
     });
 }
 

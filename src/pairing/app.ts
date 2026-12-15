@@ -5,6 +5,7 @@ import { ListenerLease } from "./lease.ts";
 import { PollingRunner } from "./poller.ts";
 import type { StateStore } from "./state-store.ts";
 import type {
+    AuthorizedMessageHandler,
     LogEntry,
     LogSink,
     NormalizedInboundMessage,
@@ -24,7 +25,7 @@ export interface ZaloBotAppOptions {
     /** Native Enconvo state adapter (or test service double). */
     stateStore: StateStore;
     logger?: LogSink;
-    onAuthorizedMessage?: (message: NormalizedInboundMessage) => void | Promise<void>;
+    onAuthorizedMessage?: AuthorizedMessageHandler;
     fetchImpl?: typeof fetch;
     now?: () => number;
     pollTimeoutSeconds?: number;
@@ -32,6 +33,14 @@ export interface ZaloBotAppOptions {
     idleDelayMs?: number;
     pairingCodeTtlMs?: number;
     requestTimeoutMs?: number;
+    /** Listener lease filename inside dataDir; defaults to the legacy single-bot lock. */
+    leaseFileName?: string;
+    /**
+     * When a multi-bot runtime verifies a token, the app accepts the identity
+     * only when `getMe` returns this exact bot id and skips a second `getMe`.
+     */
+    expectedBotId?: string;
+    preverifiedBot?: VerifiedBot;
 }
 
 const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -42,7 +51,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
     const now = options.now ?? Date.now;
     const settings = options.protectedSettings;
     const store = options.stateStore;
-    const lease = new ListenerLease(path.join(options.dataDir, "polling-listener.lock"));
+    const lease = new ListenerLease(path.join(options.dataDir, options.leaseFileName ?? "polling-listener.lock"));
     let state = await store.load();
     const zalo = new ZaloBotApi({
         baseUrl: options.zaloBaseUrl,
@@ -111,7 +120,11 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 return;
             }
             try {
-                await options.onAuthorizedMessage?.(message);
+                await options.onAuthorizedMessage?.(message, {
+                    botId: state.bot?.id ?? options.expectedBotId ?? "",
+                    bot: state.bot,
+                    owner: state.owner,
+                });
                 log("info", "owner_message_forwarded");
             } catch {
                 log("warn", "owner_message_forward_failed");
@@ -199,12 +212,20 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
             }
             const token = rawToken.trim();
             let verified: VerifiedBot;
-            try {
-                verified = await zalo.getMe(token);
-            } catch (error) {
-                const detail = error instanceof ZaloApiError ? error.safeDetail : "token verification failed";
-                log("warn", "token_verification_failed");
-                return json(502, { error: "token_verification_failed", detail: redactDetail(detail, token) });
+            if (options.preverifiedBot) {
+                verified = options.preverifiedBot;
+            } else {
+                try {
+                    verified = await zalo.getMe(token);
+                } catch (error) {
+                    const detail = error instanceof ZaloApiError ? error.safeDetail : "token verification failed";
+                    log("warn", "token_verification_failed");
+                    return json(502, { error: "token_verification_failed", detail: redactDetail(detail, token) });
+                }
+            }
+            if (options.expectedBotId && verified.id !== options.expectedBotId) {
+                log("warn", "token_bot_mismatch");
+                return json(409, { error: "bot_id_mismatch" });
             }
             await polling.stop();
             polling.conflict = null;

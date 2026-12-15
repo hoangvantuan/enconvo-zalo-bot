@@ -2,7 +2,7 @@ import { getZaloBotPluginRuntime } from "../plugin/runtime.ts";
 
 /** Body for the private Zalo Bot operator route. */
 interface OperatorParams {
-    /** Operator action to run through the private pairing/polling boundary. */
+    /** Operator action to run through the private pairing/polling/binding boundary. */
     action:
         | "status"
         | "token"
@@ -12,19 +12,45 @@ interface OperatorParams {
         | "pairing/start"
         | "pairing/confirm"
         | "pairing/reject"
-        | "disconnect";
+        | "disconnect"
+        | "binding/set"
+        | "binding/get"
+        | "binding/list"
+        | "binding/remove";
+    /** Verified Enconvo bot id; required when more than one bot is configured. */
+    botId?: string;
     /** Official Zalo Bot token for the `token` action. */
     token?: string;
     /** Pending candidate id for `pairing/confirm` and `pairing/reject`. */
     candidateId?: string;
     /** Pending Zalo user id that must match the candidate for `pairing/confirm`. */
     userId?: string;
+    /** Conversation chat id for binding actions. */
+    chatId?: string;
+    /** Explicit Project id for `binding/set`. */
+    projectId?: string;
+    /** Agent command key in <extension>|<command> form for `binding/set`. */
+    agentKey?: string;
+    /** Expected Workspace id for `binding/set`; omitted resolves current only. */
+    workspaceId?: string;
+    /** Conversation type for `binding/set`; Groups stay disabled. */
+    chatType?: string;
 }
+
+type BodyKey =
+    | "token"
+    | "candidateId"
+    | "userId"
+    | "chatId"
+    | "projectId"
+    | "agentKey"
+    | "workspaceId"
+    | "chatType";
 
 type ActionRoute = {
     method: "GET" | "POST";
     path: string;
-    bodyKeys?: Array<"token" | "candidateId" | "userId">;
+    bodyKeys?: BodyKey[];
 };
 
 const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
@@ -37,6 +63,14 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "pairing/confirm": { method: "POST", path: "/operator/pairing/confirm", bodyKeys: ["candidateId", "userId"] },
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },
     disconnect: { method: "POST", path: "/operator/disconnect" },
+    "binding/set": {
+        method: "POST",
+        path: "/operator/binding/set",
+        bodyKeys: ["chatId", "projectId", "agentKey", "workspaceId", "chatType"],
+    },
+    "binding/get": { method: "POST", path: "/operator/binding/get", bodyKeys: ["chatId"] },
+    "binding/list": { method: "POST", path: "/operator/binding/list" },
+    "binding/remove": { method: "POST", path: "/operator/binding/remove", bodyKeys: ["chatId"] },
 };
 
 function noStoreJson(status: number, body: unknown): Response {
@@ -50,10 +84,13 @@ function noStoreJson(status: number, body: unknown): Response {
 }
 
 /**
- * Private operator control for the Zalo Bot bot owner pairing and polling.
- * Actions: `status`, `token`, `polling/start`, `polling/restore`,
- * `polling/stop`, `pairing/start`, `pairing/confirm`, `pairing/reject` and
- * `disconnect`. Responses never contain the bot token.
+ * Private operator control for the Zalo Bot bot owner pairing, polling and
+ * per-bot/per-chat Project Bindings. Actions: `status`, `token`,
+ * `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`,
+ * `pairing/confirm`, `pairing/reject`, `disconnect`, `binding/set`,
+ * `binding/get`, `binding/list` and `binding/remove`. Responses never contain
+ * a bot token. When more than one verified bot is configured, `botId` must be
+ * supplied explicitly; ambiguous requests are refused.
  *
  * @param {Request} request - Request object, body is {@link OperatorParams}
  * @private
@@ -81,9 +118,16 @@ export default async function main(request: Request): Promise<Response> {
             if (params[key] !== undefined) body[key] = params[key];
         }
     }
+    let selectorSuffix = "";
+    if (params.botId !== undefined) {
+        if (typeof params.botId !== "string" || params.botId.trim() === "") {
+            return noStoreJson(400, { error: "invalid_bot_selection" });
+        }
+        selectorSuffix = `?botId=${encodeURIComponent(params.botId.trim())}`;
+    }
     try {
         const runtime = await getZaloBotPluginRuntime();
-        const internal = new Request(`http://enconvo.local${route.path}`, {
+        const internal = new Request(`http://enconvo.local${route.path}${selectorSuffix}`, {
             method: route.method,
             headers: body === undefined ? undefined : { "content-type": "application/json" },
             body: body === undefined ? undefined : JSON.stringify(body),

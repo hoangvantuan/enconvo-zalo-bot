@@ -1,6 +1,6 @@
 # Zalo Bot
 
-Enconvo plugin that pairs one Zalo bot owner privately and connects Enconvo Projects to that chat only after the host compatibility gate passes.
+Enconvo plugin that pairs Zalo bot owners privately and isolates multiple verified bots and per-conversation Project Bindings after the host compatibility gate passes.
 
 ## Host compatibility check
 
@@ -26,10 +26,11 @@ The compatibility report contains hashes and resolved target facts, never the sy
 The plugin connects the #4 pairing module to the Enconvo plugin lifecycle without creating a separate service:
 
 - The **Zalo Bot** command owns the `bot_token` password preference under command key `zalo_bot|zalo_bot`. The token is verified with `getMe` before being stored encrypted and is never returned by status, restored state or logs.
-- Private Local API route `zalo_bot/operator` accepts `{ "action": ... }` with actions `status`, `token` (`{ action: "token", token }`), `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`, `pairing/confirm` (`candidateId`, `userId`), `pairing/reject` (`candidateId`) and `disconnect`.
-- Private Local API route `zalo_bot/confirm_owner` shows the pending Zalo identity through Enconvo `Alert.show` and persists the owner only on explicit confirm.
-- The `lifecycle.onApiServerStarted` hook calls `zalo_bot/on_api_server_started`, which restores polling only when the operator previously left polling running. A webhook or second-listener conflict is refused without replacing the webhook or running a second consumer.
-- Owner messages reach the downstream `onAuthorizedMessage` port only after the single-use private pairing code and explicit confirmation, for the confirmed owner's private chat. The plugin integration leaves that port unset until the conversation intake task is built, so no agent call is made from pre-activation traffic. Memory read and write remain off by default.
+- Multiple verified bots are isolated by their `getMe` bot id: each has its own encrypted token slot, encrypted KV state, listener lock, polling loop, owner pairing and startup restore. The legacy single-bot slots stay compatible and are not overwritten when another bot is added. When more than one bot exists, private operator routes require an explicit `botId`; ambiguous requests return `409 bot_selection_required`.
+- Private Local API route `zalo_bot/operator` accepts `{ "action": ..., "botId"?: ... }` with actions `status`, `token` (`{ token }`), `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`, `pairing/confirm` (`candidateId`, `userId`), `pairing/reject` (`candidateId`), `disconnect`, and per-bot/per-chat Binding actions `binding/set`, `binding/get`, `binding/list`, `binding/remove`.
+- Private Local API route `zalo_bot/confirm_owner` accepts an optional `{ botId }`, shows the pending Zalo identity through Enconvo `Alert.show` for that bot and persists the owner only on explicit confirm.
+- The `lifecycle.onApiServerStarted` hook calls `zalo_bot/on_api_server_started`, which restores polling per bot only when the operator previously left polling running. A webhook or second-listener conflict is refused without replacing the webhook or running a second consumer, and one bot's conflict does not stop another bot's restore.
+- Owner messages reach the downstream `onAuthorizedMessage` port only after the single-use private pairing code and explicit confirmation, for the confirmed owner's private chat, with `{ botId, bot, owner }` context. Bindings are keyed by verified bot and chat, recheck Project/Agent/Memory-disabled evidence through native Enconvo APIs and block on missing evidence. Memory read and write stay off; group Bindings and group traffic stay disabled. See `docs/multi-bot-isolation.md`.
 
 The integration tests drive the built route entrypoints with local Enconvo and Zalo doubles; no real token, Zalo account, host restart or Cloud Points are used.
 
@@ -69,7 +70,7 @@ npm run typecheck
 npm run validate
 ```
 
-`npm test` runs the pairing suite, the SDK route-context suite, the compatibility suites and the plugin integration suite.
+`npm test` runs the pairing suite, the multi-bot isolation suite, the conversation Binding isolation suite, the SDK route-context suite, the compatibility suites and the plugin integration suite.
 
 `npm run build` installs the plugin into the running Enconvo and reloads it, so only run it when installing is intended. To verify a local build without touching the host, point `HOME` at a scratch directory and disable the Local API reload call:
 

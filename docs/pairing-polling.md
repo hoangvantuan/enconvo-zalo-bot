@@ -65,6 +65,10 @@ token. Mutating routes serialize state changes.
 | `POST` | `/operator/pairing/reject` | Body `{ candidateId }`. Drops a pending candidate without creating an owner; its code stays consumed. |
 | `POST` | `/operator/disconnect` | Stops polling, deletes the protected token and clears bot, owner, pairing and polling intent state without logging secrets. |
 
+Multi-bot operator actions accept `{ "botId": "<verified id>" }`. When only one bot is configured, `botId` may be omitted for compatibility. With two or more bots, `botId` is required and omitted selectors return `409 bot_selection_required`; an unknown explicit id returns `404 bot_not_found`. `token` verifies `getMe` and refuses a mismatched explicit `botId` with `409 bot_id_mismatch` before storing anything. Each bot uses `bot_token:<hash>` and `zalo_bot:state:<hash>`; the legacy `bot_token` and `zalo_bot:state` slots are read and written only for a legacy single bot and are never overwritten by new bots.
+
+Binding actions on `zalo_bot/operator` are `binding/set` (`chatId`, `projectId`, `agentKey`, optional `workspaceId`, `chatType`), `binding/get` (`chatId`), `binding/list`, and `binding/remove` (`chatId`). Bindings are keyed by verified `botId` and `chatId`, verified against native Enconvo Workspace/Project/Agent/Memory-disabled settings, and use native host sessions and `agent/call`; the plugin never stores conversation history or manages Memory. Groups stay disabled (`groups_disabled`) and group traffic never reaches a Binding. See `docs/multi-bot-isolation.md`.
+
 Pairing rules:
 
 - Only a private-chat text message matching the active single-use code creates a
@@ -141,8 +145,7 @@ Run:
 npm test
 ```
 
-This runs `test/pairing-polling.test.ts`, `test/sdk-context.test.ts`,
-`test/compatibility/*.test.ts` and `test/plugin-integration.test.ts`. The SDK
+This runs `test/pairing-polling.test.ts`, `test/multi-bot.test.ts`, `test/conversation-isolation.test.ts`, `test/sdk-context.test.ts`, `test/compatibility/*.test.ts` and `test/plugin-integration.test.ts`. The multi-bot suite runs two fake bots with token-scoped update queues, verifies verified-`getMe` selection, cross-code rejection, per-bot owner confirmation, per-bot listener locks, restart restore and one-bot disconnect without affecting the other, and verifies legacy single-bot data is untouched when another bot is added. The conversation isolation suite uses the same Agent across bots/chats, same chat id across bots, two chats on one bot and even the same Project, proving distinct host sessions/histories, Memory-disabled enforcement, native API usage, rebind isolation and fail-closed blocks for missing Memory/permission/session/Agent evidence. The SDK
 context suite builds isolated route bundles and loads them through the installed
 SDK `Router` in a worker with the `api|local_server` `workerData` and a
 `parentPort` native-channel double; it verifies token sealing, KV, Alert
