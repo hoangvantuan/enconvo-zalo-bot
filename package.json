@@ -1,0 +1,40 @@
+{
+  "$schema": "https://enconvo.com/schemas/extension.json",
+  "name": "zalo_bot",
+  "version": "0.1.0",
+  "title": "Zalo Bot",
+  "description": "Connect Enconvo Projects to Zalo through an explicitly paired bot owner.",
+  "short_description": "Zalo Bot host compatibility and pairing",
+  "author": "hoangvantuan",
+  "icon": "icon.png",
+  "license": "MIT",
+  "type": "module",
+  "minAppVersion": "2.5.12",
+  "categories": [
+    "Communication"
+  ],
+  "commands": [
+    {
+      "name": "compatibility_check",
+      "title": "Check Host Compatibility",
+      "description": "Verify Enconvo Workspace, Project, Agent, tools, sources and Memory controls, then run correlated synthetic turns and report a redacted pass or blocked result.",
+      "commandType": "command",
+      "mode": "no-view"
+    }
+  ],
+  "scripts": {
+    "build": "enconvo plugin build",
+    "dev": "enconvo plugin build --dev",
+    "validate": "enconvo plugin validate",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/compatibility/*.test.ts"
+  },
+  "dependencies": {
+    "@enconvo/api": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3"
+  }
+}
