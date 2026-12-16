@@ -34,6 +34,18 @@ The plugin connects the #4 pairing module to the Enconvo plugin lifecycle withou
 
 The integration tests drive the built route entrypoints with local Enconvo and Zalo doubles; no real token, Zalo account, host restart or Cloud Points are used.
 
+## Private owner text delivery slice
+
+The default plugin runtime with an Enconvo host client wires the paired owner's private text through a durable delivery path:
+
+- Accepted private text from the verified owner is committed to a durable SQLite inbox/outbox database at `<pairing data dir>/state/conversations.sqlite` before intake acknowledges it. Events are deduplicated by verified bot id and original message id across restarts and transport resets, and one chat's work runs in arrival order.
+- The turn uses the existing Binding and `ConversationService` with native Enconvo Workspace, Project, Agent, session and permission checks. Before processing and again before every outgoing item, the runtime verifies the current bot owner, Binding revision/generation, Workspace, exact Project, Agent, Memory-disabled permissions and host session; insufficient evidence withholds the work without Personal fallback. Groups and Memory read/write remain off.
+- The SQLite store holds only inbox items, result chunks and receipts; host sessions and Memory remain owned by Enconvo. Replies are persisted before sending, split into ordered Unicode-safe chunks of at most 2,000 characters, and sent with `sendMessage` using the same bot's T-13 protected token to the original private chat id.
+- Known transient send failures use bounded exponential backoff without re-running the Agent. Lost confirmation, a crash during an Agent call, or a crash during a send becomes uncertain and is never automatically repeated after restart. Pending accepted work resumes in order after restart, and delivered queue bodies are cleared while identifiers and status remain for deduplication.
+- The operator `status` response includes a body-free `conversation` summary (`accepted`, `pending`, `delivered`, `uncertain`, `failed`, `blocked`, `withheld`, `oldestPendingAt`).
+
+`test/private-conversation-flow.test.ts` drives fake Zalo updates through the runtime to the fake Zalo transport for replay deduplication across restart, ten queued messages across restart, 4,500-character Unicode splitting, transient retry, lost confirmation, permission revocation before delivery, wrong owner rejection, two-bot isolation and unknown in-flight Agent recovery. Only local doubles and simulated SQLite/restart conditions are used; real Zalo `sendMessage` behavior, provider retries/limits, real host install/restart and attachment or group delivery remain unverified.
+
 ## Run
 
 The command **Check Host Compatibility** and the Local API route `zalo_bot/compatibility` accept the same JSON fields:
@@ -70,7 +82,7 @@ npm run typecheck
 npm run validate
 ```
 
-`npm test` runs the pairing suite, the multi-bot isolation suite, the conversation Binding isolation suite, the SDK route-context suite, the compatibility suites and the plugin integration suite.
+`npm test` runs the pairing suite, the multi-bot isolation suite, the conversation Binding isolation suite, the private conversation flow suite, the SDK route-context suite, the compatibility suites and the plugin integration suite.
 
 `npm run build` installs the plugin into the running Enconvo and reloads it, so only run it when installing is intended. To verify a local build without touching the host, point `HOME` at a scratch directory and disable the Local API reload call:
 

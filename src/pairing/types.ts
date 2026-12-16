@@ -45,7 +45,7 @@ export interface AuthorizedMessageContext {
 export type AuthorizedMessageHandler = (
     message: NormalizedInboundMessage,
     context: AuthorizedMessageContext,
-) => void | Promise<void>;
+) => void | boolean | Promise<void | boolean>;
 
 export interface PersistedState {
     version: 1;
@@ -84,9 +84,12 @@ export interface OperatorStatus {
     pairing: ActivePairingCode | null;
     pendingOwner: PendingOwnerCandidate | null;
     owner: OwnerRecord | null;
+    conversation?: Record<string, unknown>;
 }
 
 export interface ZaloBotApp {
     handleOperatorRequest(request: Request): Promise<Response>;
     close(): Promise<void>;
+    getAuthorizationSnapshot?(): Promise<{ bot: VerifiedBot | null; owner: OwnerRecord | null }>;
+    getProtectedToken?(): Promise<string | null>;
 }

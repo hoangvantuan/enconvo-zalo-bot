@@ -91,6 +91,7 @@ export class FakeEnconvoHost {
     storedSessionProjectOverride: string | null | undefined = undefined;
     agentAnswerOverride: ((token: string | null, params: any) => string) | null = null;
     agentCallOverride: ((params: any, session: FakeSession) => any) | null = null;
+    agentCallGate: Promise<void> | null = null;
     agentIdentityOverride: string | null = null;
     agentStatusOverride: string | null = null;
     agentQuestionOverride: unknown = undefined;
@@ -275,6 +276,7 @@ export class FakeEnconvoHost {
                 const sessionId = String(params.sessionId ?? "");
                 const session = this.sessions.get(sessionId);
                 if (!session) throw new Error("called chat not found");
+                if (this.agentCallGate) await this.agentCallGate;
                 if (this.agentCallOverride) {
                     return structuredClone(this.agentCallOverride(safeParams, session));
                 }

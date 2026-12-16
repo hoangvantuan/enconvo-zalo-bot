@@ -49,6 +49,10 @@ export class ZaloBotApi {
         return { url };
     }
 
+    async sendMessage(token: string, chatId: string, text: string): Promise<unknown> {
+        return this.call(token, "sendMessage", { chat_id: chatId, text }, undefined, this.requestTimeoutMs);
+    }
+
     async getUpdates(token: string, timeoutSeconds: number, signal?: AbortSignal): Promise<unknown> {
         const timeoutPromise = AbortSignal.timeout((timeoutSeconds + 5) * 1000);
         const combined = signal ? AbortSignal.any([signal, timeoutPromise]) : timeoutPromise;

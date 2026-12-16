@@ -63,6 +63,8 @@ export type ConversationOutcome =
           projectId: string;
           agentKey: string;
           hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
           answer: string;
       }
     | {
@@ -73,6 +75,21 @@ export type ConversationOutcome =
           /** True when the agent call was attempted before a response failed isolation checks. */
           agentCalled: boolean;
       };
+
+export interface DeliveryRecheckInput {
+    botId: string;
+    chatId: string;
+    projectId: string;
+    agentKey: string;
+    bindingRevision: number;
+    bindingGeneration: number;
+    hostSessionId: string;
+    ownerUserId: string;
+}
+
+export type DeliveryRecheckResult =
+    | { ok: true }
+    | { ok: false; blocker: ConversationBlocker };
 
 export interface BindingStore {
     load(botId: string): Promise<ConversationBinding[]>;

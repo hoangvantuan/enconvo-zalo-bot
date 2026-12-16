@@ -45,6 +45,10 @@ export interface ZaloBotPluginRuntimeOptions {
     idleDelayMs?: number;
     pairingCodeTtlMs?: number;
     requestTimeoutMs?: number;
+    inboxProcessing?: "auto" | "paused";
+    inboxPath?: string;
+    deliveryRetryBaseMs?: number;
+    deliveryMaxAttempts?: number;
 }
 
 export interface ZaloBotPluginRuntime {
@@ -54,7 +58,7 @@ export interface ZaloBotPluginRuntime {
     /** Shows the pending identity in Enconvo for the selected bot and confirms only on explicit confirm. */
     confirmPendingOwner(botId?: string): Promise<EnconvoConfirmationOutcome>;
     /** Stops polling and releases every listener lease held by this runtime. */
-    close(): Promise<void>;
+    close(options?: { abandonInFlight?: boolean }): Promise<void>;
 }
 
 type RuntimeSlot = {
@@ -99,16 +103,22 @@ export async function createZaloBotPluginRuntime(
         idleDelayMs: options.idleDelayMs,
         pairingCodeTtlMs: options.pairingCodeTtlMs,
         requestTimeoutMs: options.requestTimeoutMs,
+        inboxProcessing: options.inboxProcessing,
+        inboxPath: options.inboxPath,
+        deliveryRetryBaseMs: options.deliveryRetryBaseMs,
+        deliveryMaxAttempts: options.deliveryMaxAttempts,
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),
-        close: () => multi.close(),
+        close: async () => {
+            await multi.close();
+        },
     };
     return {
         app,
         restorePollingOnStartup: () => multi.restorePollingOnStartup(),
         confirmPendingOwner: (botId?: string) => multi.confirmPendingOwner(botId),
-        close: () => multi.close(),
+        close: (closeOptions) => multi.close(closeOptions),
     };
 }
 

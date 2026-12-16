@@ -282,12 +282,13 @@ test("two bots sharing one Agent bind the same chat id to isolated Projects, ses
         // Group traffic never reaches bindings, the host or agent calls.
         const callsBeforeGroup = host.calls.length;
         const outcomesBeforeGroup = harness.outcomes.length;
+        const sendCallsBeforeGroup = fake.callsFor("sendMessage").length;
         const processedA3 = (await harness.call({ action: "status", botId: BOT_A })).body.polling.processedUpdates;
         fake.enqueue(TOKEN_A, groupText("group hello", OWNER_A, "group-1"));
         await waitFor(async () => (await harness.call({ action: "status", botId: BOT_A })).body.polling.processedUpdates > processedA3, "group processed");
         assert.equal(host.calls.length, callsBeforeGroup);
         assert.equal(harness.outcomes.length, outcomesBeforeGroup);
-        assert.equal(fake.callsFor("sendMessage").length, 0);
+        assert.equal(fake.callsFor("sendMessage").length, sendCallsBeforeGroup);
 
         const logs = JSON.stringify(harness.logs);
         assert.equal(logs.includes(TOKEN_A), false);

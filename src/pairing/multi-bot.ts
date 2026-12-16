@@ -1,9 +1,13 @@
+import path from "node:path";
+
 import type { HostClient } from "../compatibility/types.ts";
 import {
     ConversationService,
     createEnconvoKvBindingStore,
     type ConversationOutcome,
 } from "../conversations/index.ts";
+import { ConversationPipeline } from "../conversations/pipeline.ts";
+import { SqliteConversationStore } from "../conversations/sqlite-store.ts";
 import { createZaloBotApp } from "./app.ts";
 import {
     LEGACY_LEASE_FILE,
@@ -45,6 +49,10 @@ export interface ZaloBotMultiRuntimeOptions {
     idleDelayMs?: number;
     pairingCodeTtlMs?: number;
     requestTimeoutMs?: number;
+    inboxProcessing?: "auto" | "paused";
+    inboxPath?: string;
+    deliveryRetryBaseMs?: number;
+    deliveryMaxAttempts?: number;
 }
 
 type DiscoveredBots = {
@@ -69,6 +77,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
     private readonly legacyStateStore;
     private readonly zalo: ZaloBotApi;
     private readonly conversations: ConversationService | null;
+    private readonly pipeline: ConversationPipeline | null;
     private legacyApp: ZaloBotApp | null = null;
     private readonly scopedApps = new Map<string, ZaloBotApp>();
 
@@ -89,39 +98,76 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   now: options.now,
               })
             : null;
+        if (this.conversations) {
+            const store = new SqliteConversationStore(
+                options.inboxPath ?? path.join(options.dataDir, "state", "conversations.sqlite"),
+            );
+            this.pipeline = new ConversationPipeline({
+                store,
+                conversations: this.conversations,
+                sendMessage: async (input) => this.zalo.sendMessage(input.token, input.chatId, input.text),
+                getAuthorization: (botId) => this.getBotAuthorization(botId),
+                getToken: (botId) => this.getBotToken(botId),
+                logger: this.logger,
+                onConversationOutcome: options.onConversationOutcome,
+                now: options.now,
+                retryBaseMs: options.deliveryRetryBaseMs,
+                maxAttempts: options.deliveryMaxAttempts,
+                processingEnabled: options.inboxProcessing !== "paused",
+            });
+        } else {
+            this.pipeline = null;
+        }
+    }
+
+    private async resolveAppForBotId(botId: string): Promise<ZaloBotApp | null> {
+        if (!botId) return null;
+        const scoped = this.scopedApps.get(botId);
+        if (scoped) return scoped;
+        if (this.legacyApp) {
+            const snapshot = await this.legacyApp.getAuthorizationSnapshot?.();
+            if (snapshot?.bot?.id === botId) return this.legacyApp;
+        }
+        const discovered = await this.discoverBots();
+        if (discovered.legacyBotId === botId) return this.getLegacyApp();
+        if (discovered.scopedBotIds.includes(botId)) return this.getScopedApp(botId);
+        return null;
+    }
+
+    private async getBotAuthorization(botId: string) {
+        const app = await this.resolveAppForBotId(botId);
+        if (!app?.getAuthorizationSnapshot) return null;
+        return app.getAuthorizationSnapshot();
+    }
+
+    private async getBotToken(botId: string): Promise<string | null> {
+        const app = await this.resolveAppForBotId(botId);
+        if (!app?.getProtectedToken || !app.getAuthorizationSnapshot) return null;
+        const snapshot = await app.getAuthorizationSnapshot();
+        if (!snapshot.bot || snapshot.bot.id !== botId) return null;
+        try {
+            const token = await app.getProtectedToken();
+            return typeof token === "string" && token.trim().length > 0 ? token : null;
+        } catch {
+            return null;
+        }
     }
 
     private async authorizedHandler(
         message: NormalizedInboundMessage,
         context: AuthorizedMessageContext,
-    ): Promise<void> {
-        if (this.conversations) {
-            let outcome: ConversationOutcome;
-            try {
-                outcome = await this.conversations.handleMessage(message, context);
-            } catch {
-                outcome = {
-                    status: "blocked",
-                    botId: context.botId,
-                    chatId: message.chat.id,
-                    blocker: {
-                        code: "isolation_check_failed",
-                        detail: "Isolation could not be verified; the turn was withheld.",
-                    },
-                    agentCalled: false,
-                };
+    ): Promise<boolean> {
+        if (this.pipeline) {
+            const result = await this.pipeline.enqueue(message, context);
+            if (result === "accepted") {
+                await this.options.onAuthorizedMessage?.(message, context);
+                return true;
             }
-            this.options.onConversationOutcome?.(outcome);
-            if (outcome.status === "blocked") {
-                this.log("warn", "conversation_blocked", {
-                    botId: context.botId,
-                    blocker: outcome.blocker.code,
-                });
-            } else {
-                this.log("info", "conversation_completed", { botId: context.botId });
-            }
+            this.log("info", "owner_message_not_accepted", { botId: context.botId, reason: result });
+            return false;
         }
         await this.options.onAuthorizedMessage?.(message, context);
+        return true;
     }
 
     private log(level: LogEntry["level"], event: string, fields?: LogEntry["fields"]): void {
@@ -141,6 +187,10 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             pairingCodeTtlMs: this.options.pairingCodeTtlMs,
             requestTimeoutMs: this.options.requestTimeoutMs,
             onAuthorizedMessage: this.authorizedHandler.bind(this),
+            conversationStatus: async (botId: string | null) => {
+                if (!this.pipeline || !botId) return undefined;
+                return this.pipeline.summary(botId) as unknown as Record<string, unknown>;
+            },
         };
     }
 
@@ -460,11 +510,12 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         return confirmPendingOwnerInEnconvo(app, this.options.native.Alert);
     }
 
-    async close(): Promise<void> {
+    async close(options: { abandonInFlight?: boolean } = {}): Promise<void> {
         const apps = [...this.scopedApps.values(), ...(this.legacyApp ? [this.legacyApp] : [])];
         this.scopedApps.clear();
         this.legacyApp = null;
         await Promise.allSettled(apps.map((app) => app.close()));
+        if (this.pipeline) await this.pipeline.close(options);
     }
 }
 

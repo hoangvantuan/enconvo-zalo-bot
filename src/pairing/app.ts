@@ -41,6 +41,9 @@ export interface ZaloBotAppOptions {
      */
     expectedBotId?: string;
     preverifiedBot?: VerifiedBot;
+    conversationStatus?: (
+        botId: string | null,
+    ) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
 }
 
 const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -120,14 +123,19 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 return;
             }
             try {
-                await options.onAuthorizedMessage?.(message, {
+                const forwarded = await options.onAuthorizedMessage?.(message, {
                     botId: state.bot?.id ?? options.expectedBotId ?? "",
                     bot: state.bot,
                     owner: state.owner,
                 });
-                log("info", "owner_message_forwarded");
+                if (forwarded === false) {
+                    log("info", "owner_message_not_accepted");
+                } else {
+                    log("info", "owner_message_forwarded");
+                }
             } catch {
                 log("warn", "owner_message_forward_failed");
+                throw new Error("owner_message_forward_failed");
             }
             return;
         }
@@ -179,6 +187,8 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
 
     async function status(): Promise<OperatorStatus> {
         const token = await settings.getToken().catch(() => null);
+        const botId = state.bot?.id ?? options.expectedBotId ?? null;
+        const conversation = options.conversationStatus ? await options.conversationStatus(botId) : undefined;
         return {
             bot: state.bot,
             tokenConfigured: Boolean(token),
@@ -191,6 +201,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
             pairing: state.pairing,
             pendingOwner: state.pendingOwner,
             owner: state.owner,
+            ...(conversation ? { conversation } : {}),
         };
     }
 
@@ -404,6 +415,16 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         async close() {
             await polling.stop();
             await queue;
+        },
+        async getAuthorizationSnapshot() {
+            return { bot: state.bot, owner: state.owner };
+        },
+        async getProtectedToken() {
+            try {
+                return await settings.getToken();
+            } catch {
+                return null;
+            }
         },
     };
 }

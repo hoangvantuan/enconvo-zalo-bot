@@ -31,6 +31,22 @@ export type FakeBotAccount = {
 
 export type RecordedZaloCall = { method: string; token: string; body: any };
 
+export type FakeSendMessageOutcome = {
+    dropResponse?: boolean;
+    invalidJson?: boolean;
+    httpStatus?: number;
+    ok?: boolean;
+    error?: string;
+    result?: unknown;
+};
+
+export type FakeSendMessageBehavior = (input: {
+    token: string;
+    bot: FakeBotAccount;
+    body: any;
+    callIndex: number;
+}) => FakeSendMessageOutcome | undefined | Promise<FakeSendMessageOutcome | undefined>;
+
 /** Local Zalo Bot Platform HTTP double serving multiple token-scoped bots. */
 export class FakeMultiZalo {
     private server: http.Server | null = null;
@@ -39,6 +55,7 @@ export class FakeMultiZalo {
     bots = new Map<string, FakeBotAccount>();
     updates = new Map<string, any[]>();
     getUpdatesErrors = new Map<string, string>();
+    sendMessageBehavior: FakeSendMessageBehavior | null = null;
 
     addBot(account: FakeBotAccount): void {
         this.bots.set(account.token, {
@@ -107,6 +124,39 @@ export class FakeMultiZalo {
                 } else {
                     send({ ok: true, result: null });
                 }
+                return;
+            }
+            if (method === "sendMessage") {
+                const callIndex = this.calls.filter((call) => call.method === "sendMessage").length;
+                const outcome = this.sendMessageBehavior
+                    ? await this.sendMessageBehavior({ token, bot, body, callIndex })
+                    : undefined;
+                if (outcome?.dropResponse) {
+                    res.destroy();
+                    return;
+                }
+                if (outcome?.invalidJson) {
+                    if (!res.destroyed && !res.writableEnded) {
+                        res.writeHead(200, { "content-type": "application/json" });
+                        res.end("not-json");
+                    }
+                    return;
+                }
+                if (outcome?.httpStatus) {
+                    if (!res.destroyed && !res.writableEnded) {
+                        res.writeHead(outcome.httpStatus, { "content-type": "application/json" });
+                        res.end(JSON.stringify(outcome.result ?? { ok: false, error: "http_error" }));
+                    }
+                    return;
+                }
+                if (outcome?.ok === false) {
+                    send({ ok: false, error: outcome.error ?? "rejected" });
+                    return;
+                }
+                send({
+                    ok: true,
+                    result: outcome?.result ?? { message_id: `zm-${callIndex}`, chat_id: body?.chat_id ?? null },
+                });
                 return;
             }
             send({ ok: true, result: {} });
@@ -260,6 +310,9 @@ export async function startMultiHarness(options: {
     dataDir?: string;
     host?: HostClient;
     onAuthorizedMessage?: (record: AuthorizedRecord) => void | Promise<void>;
+    inboxProcessing?: "auto" | "paused";
+    deliveryRetryBaseMs?: number;
+    deliveryMaxAttempts?: number;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -270,6 +323,9 @@ export async function startMultiHarness(options: {
         zaloBaseUrl: options.fake.url,
         dataDir,
         host: options.host,
+        inboxProcessing: options.inboxProcessing,
+        deliveryRetryBaseMs: options.deliveryRetryBaseMs,
+        deliveryMaxAttempts: options.deliveryMaxAttempts,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
         logger: (entry) => logs.push(entry),
         onAuthorizedMessage: async (message, context) => {
