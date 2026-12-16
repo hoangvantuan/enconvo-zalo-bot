@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { emptyState, normalizeState, serializeState, type StateStore } from "./state-store.ts";
 import type { OperatorStatus, PersistedState, ProtectedSettings, ZaloBotApp } from "./types.ts";
 
@@ -57,7 +59,7 @@ export interface EnconvoProtectedSettingsOptions {
 }
 
 type ProtectedSettingsNative = Pick<EnconvoNativeApi, "CommandManageUtils" | "PreferenceManageUtils"> &
-    Partial<Pick<EnconvoNativeApi, "EncryptUtils">>;
+    Partial<Pick<EnconvoNativeApi, "EncryptUtils" | "KV">>;
 
 /**
  * Stores the Zalo Bot token as an encrypted Enconvo password preference.
@@ -74,11 +76,13 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
     private readonly native: ProtectedSettingsNative;
     private readonly commandKey: string;
     private readonly tokenKey: string;
+    private readonly guardKey: string;
 
     constructor(native: ProtectedSettingsNative, options: EnconvoProtectedSettingsOptions = {}) {
         this.native = native;
         this.commandKey = options.commandKey ?? DEFAULT_ZALO_BOT_COMMAND_KEY;
         this.tokenKey = options.tokenKey ?? "bot_token";
+        this.guardKey = `zalo_bot:token_guard:${createHash("sha256").update(this.tokenKey).digest("hex").slice(0, 32)}`;
     }
 
     private isScopedToken(): boolean {
@@ -101,7 +105,69 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         return decrypted.trim().length > 0 ? decrypted : null;
     }
 
-    async getToken(): Promise<string | null> {
+    private async readTokenGuardState(): Promise<"clear" | "blocked"> {
+        const kv = this.native.KV;
+        if (!kv || typeof kv.get !== "function") {
+            throw new Error("protected_token_state_unreadable");
+        }
+        let stored: string | null | undefined;
+        try {
+            stored = await kv.get(this.guardKey, null);
+        } catch {
+            throw new Error("protected_token_state_unreadable");
+        }
+        if (stored === null || stored === undefined || stored === "") return "clear";
+        return "blocked";
+    }
+
+    private async writeTokenGuard(): Promise<void> {
+        const kv = this.native.KV;
+        const encryptUtils = this.native.EncryptUtils;
+        if (
+            !kv ||
+            typeof kv.get !== "function" ||
+            typeof kv.set !== "function" ||
+            !encryptUtils ||
+            typeof encryptUtils.encrypt !== "function"
+        ) {
+            throw new Error("protected_token_guard_save_failed");
+        }
+        const marker = JSON.stringify({ version: 1, blocked: true });
+        let raw: unknown;
+        try {
+            raw = await encryptUtils.encrypt(marker);
+        } catch {
+            throw new Error("protected_token_guard_save_failed");
+        }
+        if (raw === null || raw === undefined) throw new Error("protected_token_guard_save_failed");
+        const sealed = String(raw);
+        if (sealed.length === 0 || sealed === marker) throw new Error("protected_token_guard_save_failed");
+        try {
+            await kv.set(this.guardKey, sealed);
+            const readBack = await kv.get(this.guardKey, null);
+            if (readBack !== sealed) throw new Error("protected_token_guard_save_failed");
+        } catch {
+            throw new Error("protected_token_guard_save_failed");
+        }
+    }
+
+    private async clearTokenGuard(): Promise<void> {
+        const kv = this.native.KV;
+        if (!kv || typeof kv.get !== "function" || typeof kv.set !== "function") {
+            throw new Error("protected_token_guard_clear_failed");
+        }
+        try {
+            await kv.set(this.guardKey, "");
+            const readBack = await kv.get(this.guardKey, null);
+            if (readBack !== null && readBack !== undefined && readBack !== "") {
+                throw new Error("protected_token_guard_clear_failed");
+            }
+        } catch {
+            throw new Error("protected_token_guard_clear_failed");
+        }
+    }
+
+    private async readStoredToken(): Promise<string | null> {
         if (!this.isScopedToken()) {
             const config = await this.native.CommandManageUtils.loadCommandConfig({
                 commandKey: this.commandKey,
@@ -117,6 +183,19 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         const raw = config[this.tokenKey];
         if (typeof raw !== "string" || raw.length === 0) return null;
         return this.decryptScopedToken(raw);
+    }
+
+    async getToken(): Promise<string | null> {
+        try {
+            if ((await this.readTokenGuardState()) === "blocked") return null;
+        } catch {
+            return null;
+        }
+        try {
+            return await this.readStoredToken();
+        } catch {
+            return null;
+        }
     }
 
     private async readRawStoredToken(): Promise<{ present: boolean; raw: unknown }> {
@@ -151,7 +230,7 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         }
         let token: string | null;
         try {
-            token = await this.getToken();
+            token = await this.readStoredToken();
         } catch {
             token = null;
         }
@@ -184,7 +263,7 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         }
         let restored: string | null;
         try {
-            restored = await this.getToken();
+            restored = await this.readStoredToken();
         } catch {
             restored = null;
         }
@@ -194,7 +273,14 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
     }
 
     async setToken(token: string): Promise<void> {
-        const previousToken = await this.readExistingToken();
+        let guardState: "clear" | "blocked";
+        try {
+            guardState = await this.readTokenGuardState();
+        } catch {
+            throw new Error("protected_token_state_unreadable");
+        }
+        const previousToken = guardState === "blocked" ? null : await this.readExistingToken();
+        await this.writeTokenGuard();
         let writeFailed = false;
         try {
             await this.native.PreferenceManageUtils.updatePreference({
@@ -208,21 +294,27 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         }
         let readBack: string | null;
         try {
-            readBack = await this.getToken();
+            readBack = await this.readStoredToken();
         } catch {
             readBack = null;
         }
-        if (!writeFailed && readBack === token) return;
+        if (!writeFailed && readBack === token) {
+            await this.clearTokenGuard();
+            return;
+        }
+        const errorCode = writeFailed
+            ? "protected_token_storage_write_failed"
+            : "protected_token_storage_verification_failed";
         if (previousToken === null) {
-            return this.clearUnverifiedToken(
-                writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed",
-            );
+            return this.clearUnverifiedToken(errorCode);
         }
         if (readBack === previousToken) {
-            throw new Error(writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed");
+            await this.clearTokenGuard();
+            throw new Error(errorCode);
         }
         await this.restorePreviousToken(previousToken);
-        throw new Error(writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed");
+        await this.clearTokenGuard();
+        throw new Error(errorCode);
     }
 
     async deleteToken(): Promise<void> {
@@ -230,6 +322,7 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
             preferenceKey: this.commandKey,
             keys: [this.tokenKey],
         });
+        await this.clearTokenGuard();
     }
 }
 

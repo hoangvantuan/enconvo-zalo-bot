@@ -107,8 +107,13 @@ and `package.json`:
 - The `zalo_bot` command declares the encrypted password preference `bot_token`,
   stored under `zalo_bot|zalo_bot`. `createZaloBotPluginRuntime` wires
   `createEnconvoProtectedSettings` and `createEnconvoKvStateStore` into
-  `createZaloBotApp`. The default Zalo API base is the official
-  `https://bot-api.zaloplatforms.com`.
+  `createZaloBotApp`. Each token key has a sealed per-bot update guard in
+  encrypted Enconvo KV, written and verified before a token write and checked
+  on every token read; a guard that cannot be saved or read, or that remains
+  after a failed write, restore or cleanup, blocks status, manual polling,
+  pairing and startup restore for that bot until re-entering a token passes
+  `getMe` and verified encrypted read-back clears the guard. The default Zalo
+  API base is the official `https://bot-api.zaloplatforms.com`.
 - The private Local API route `zalo_bot/operator` mounts `handleOperatorRequest`
   without starting `startOperatorServer`. `zalo_bot/confirm_owner` calls
   `confirmPendingOwnerInEnconvo`, and `lifecycle.onApiServerStarted` calls

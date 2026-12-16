@@ -503,3 +503,204 @@ test("failed token update preserves the old token, leaves other bots untouched a
         fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
+
+test("failed token write and rollback with failed cleanup block use until verified token is entered again", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_A_NEXT, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.MultiB" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-token-double-failure-"));
+    const first = await startMultiHarness({ fake, enconvo, dataDir });
+    let second: Awaited<ReturnType<typeof startMultiHarness>> | null = null;
+    try {
+        assert.equal((await first.call({ action: "token", botId: BOT_A, token: TOKEN_A })).status, 200);
+        assert.equal((await first.call({ action: "token", botId: BOT_B, token: TOKEN_B })).status, 200);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_A })).status, 200);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_B })).status, 200);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_A).length >= 1 && fake.callsFor("getUpdates", TOKEN_B).length >= 1,
+            "both bots polling before double failure",
+        );
+        const commandPreferences = () => enconvo.preferences["zalo_bot|zalo_bot"]!;
+        const prefKeyA = botTokenKey(BOT_A);
+        const prefKeyB = botTokenKey(BOT_B);
+        const preferenceB = commandPreferences()[prefKeyB];
+        let restoreAttempted = false;
+        enconvo.afterUpdatePreference = (params) => {
+            if (params.keys.includes(prefKeyA) && params.value === TOKEN_A_NEXT) {
+                enconvo.decryptFaults.push("throw");
+                enconvo.afterUpdatePreference = null;
+                restoreAttempted = true;
+            }
+        };
+        enconvo.updatePreferenceFailure = (params) =>
+            restoreAttempted && params.keys.includes(prefKeyA) && params.value === TOKEN_A;
+        enconvo.removePreferenceKeysFailure = (params) => params.keys.includes(prefKeyA);
+
+        const failedUpdate = await first.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(failedUpdate.status, 500);
+        assert.equal(failedUpdate.body.error, "protected_token_restore_failed_cleanup_failed");
+        assert.equal(JSON.stringify(failedUpdate.body).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(first.logs).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(first.logs).includes(TOKEN_A), false);
+        const rawA = commandPreferences()[prefKeyA];
+        assert.equal(typeof rawA, "string");
+        assert.equal(await enconvo.EncryptUtils.decrypt(String(rawA)), TOKEN_A_NEXT);
+        assert.equal(commandPreferences()[prefKeyB], preferenceB);
+
+        const updatesNextAfterFailure = fake.callsFor("getUpdates", TOKEN_A_NEXT).length;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        assert.equal(fake.callsFor("getUpdates", TOKEN_A_NEXT).length, updatesNextAfterFailure);
+        const statusA = await first.call({ action: "status", botId: BOT_A });
+        assert.equal(statusA.status, 200);
+        assert.equal(statusA.body.tokenConfigured, false);
+        assert.equal(statusA.body.polling.running, false);
+        const manualStartA = await first.call({ action: "polling/start", botId: BOT_A });
+        assert.equal(manualStartA.status, 409);
+        assert.equal(manualStartA.body.error, "token_not_configured");
+        const statusB = await first.call({ action: "status", botId: BOT_B });
+        assert.equal(statusB.status, 200);
+        assert.equal(statusB.body.tokenConfigured, true);
+        assert.equal(statusB.body.polling.running, true);
+        const updatesBBefore = fake.callsFor("getUpdates", TOKEN_B).length;
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_B).length > updatesBBefore, "bot B keeps polling");
+
+        await first.stop();
+        second = await startMultiHarness({ fake, enconvo, dataDir });
+        const restartedStatusA = await second.call({ action: "status", botId: BOT_A });
+        assert.equal(restartedStatusA.status, 200);
+        assert.equal(restartedStatusA.body.tokenConfigured, false);
+        const startup = await second.startup();
+        assert.equal(startup.status, 409);
+        const restoredA = startup.body.bots.find((entry: any) => entry.botId === BOT_A);
+        const restoredB = startup.body.bots.find((entry: any) => entry.botId === BOT_B);
+        assert.equal(restoredA.status, 409);
+        assert.equal(restoredA.body.error, "token_not_configured");
+        assert.equal(restoredA.body.restored, false);
+        assert.equal(restoredB.status, 200);
+        assert.equal(restoredB.body.restored, true);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_B).length > updatesBBefore,
+            "bot B restored without bot A",
+        );
+        assert.equal(fake.callsFor("getUpdates", TOKEN_A_NEXT).length, 0);
+        assert.equal((await second.call({ action: "polling/start", botId: BOT_A })).status, 409);
+
+        enconvo.updatePreferenceFailure = null;
+        enconvo.removePreferenceKeysFailure = null;
+        const badRecovery = await second.call({ action: "token", botId: BOT_A, token: "secret-bad-recovery-token" });
+        assert.equal(badRecovery.status, 502);
+        assert.equal((await second.call({ action: "status", botId: BOT_A })).body.tokenConfigured, false);
+        assert.equal((await second.call({ action: "polling/start", botId: BOT_A })).status, 409);
+
+        const recovered = await second.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(recovered.status, 200);
+        assert.equal(recovered.body.tokenConfigured, true);
+        assert.equal(commandPreferences()[prefKeyB], preferenceB);
+        assert.equal(
+            await enconvo.EncryptUtils.decrypt(String(commandPreferences()[prefKeyA])),
+            TOKEN_A_NEXT,
+        );
+        assert.equal(JSON.stringify(enconvo.kv).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(second.logs).includes(TOKEN_A_NEXT), false);
+        assert.equal((await second.call({ action: "status", botId: BOT_B })).body.polling.running, true);
+        const recoveredStart = await second.call({ action: "polling/start", botId: BOT_A });
+        assert.equal(recoveredStart.status, 200);
+        assert.equal(recoveredStart.body.polling.running, true);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_A_NEXT).length >= 1,
+            "recovered token starts polling",
+        );
+    } finally {
+        if (second) await second.stop().catch(() => {});
+        await first.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test("failed rollback verification with failed cleanup keeps legacy bot blocked while a new bot stays healthy", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_A_NEXT, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.MultiB" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-legacy-rollback-failure-"));
+    const first = await startMultiHarness({ fake, enconvo, dataDir });
+    let second: Awaited<ReturnType<typeof startMultiHarness>> | null = null;
+    try {
+        assert.equal((await first.call({ action: "token", token: TOKEN_A })).status, 200);
+        assert.equal((await first.call({ action: "token", botId: BOT_B, token: TOKEN_B })).status, 200);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_A })).status, 200);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_B })).status, 200);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_A).length >= 1 && fake.callsFor("getUpdates", TOKEN_B).length >= 1,
+            "legacy and new bots polling before failure",
+        );
+        const commandPreferences = () => enconvo.preferences["zalo_bot|zalo_bot"]!;
+        const prefKeyB = botTokenKey(BOT_B);
+        const preferenceB = commandPreferences()[prefKeyB];
+        enconvo.afterUpdatePreference = (params) => {
+            if (params.keys.includes("bot_token") && params.value === TOKEN_A_NEXT) {
+                enconvo.decryptFaults.push("wrong", "wrong", "wrong", "wrong");
+                enconvo.afterUpdatePreference = null;
+            }
+        };
+        enconvo.removePreferenceKeysFailure = (params) => params.keys.includes("bot_token");
+
+        const failedUpdate = await first.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(failedUpdate.status, 500);
+        assert.equal(failedUpdate.body.error, "protected_token_restore_verification_failed_cleanup_failed");
+        assert.equal(JSON.stringify(failedUpdate.body).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(first.logs).includes(TOKEN_A_NEXT), false);
+        const rawLegacy = commandPreferences().bot_token;
+        assert.equal(typeof rawLegacy, "string");
+        assert.equal(await enconvo.EncryptUtils.decrypt(String(rawLegacy)), TOKEN_A);
+
+        const statusA = await first.call({ action: "status", botId: BOT_A });
+        assert.equal(statusA.status, 200);
+        assert.equal(statusA.body.tokenConfigured, false);
+        assert.equal(statusA.body.bot.id, BOT_A);
+        assert.equal(statusA.body.polling.running, false);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_A })).status, 409);
+        const statusB = await first.call({ action: "status", botId: BOT_B });
+        assert.equal(statusB.body.tokenConfigured, true);
+        assert.equal(statusB.body.polling.running, true);
+        assert.equal(commandPreferences()[prefKeyB], preferenceB);
+        const updatesBBefore = fake.callsFor("getUpdates", TOKEN_B).length;
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_B).length > updatesBBefore, "new bot keeps polling");
+
+        await first.stop();
+        second = await startMultiHarness({ fake, enconvo, dataDir });
+        const startup = await second.startup();
+        assert.equal(startup.status, 409);
+        const restoredA = startup.body.bots.find((entry: any) => entry.botId === BOT_A);
+        const restoredB = startup.body.bots.find((entry: any) => entry.botId === BOT_B);
+        assert.equal(restoredA.status, 409);
+        assert.equal(restoredA.body.error, "token_not_configured");
+        assert.equal(restoredA.body.restored, false);
+        assert.equal(restoredB.status, 200);
+        assert.equal(restoredB.body.restored, true);
+        assert.equal(fake.callsFor("getUpdates", TOKEN_A_NEXT).length, 0);
+
+        enconvo.removePreferenceKeysFailure = null;
+        const recovered = await second.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(recovered.status, 200);
+        assert.equal(recovered.body.tokenConfigured, true);
+        assert.equal(commandPreferences()[botTokenKey(BOT_B)], preferenceB);
+        assert.equal((await second.call({ action: "status", botId: BOT_B })).body.polling.running, true);
+        assert.equal((await second.call({ action: "polling/start", botId: BOT_A })).status, 200);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_A_NEXT).length >= 1,
+            "legacy bot recovered with new token",
+        );
+    } finally {
+        if (second) await second.stop().catch(() => {});
+        await first.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});

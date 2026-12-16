@@ -149,6 +149,10 @@ export class FakeEnconvoNative {
     alertAction: "confirm" | "cancel" = "cancel";
     decryptFaults: Array<"throw" | "empty" | "same" | "wrong"> = [];
     afterUpdatePreference: ((params: { preferenceKey: string; keys: string[]; value: unknown }) => void) | null = null;
+    updatePreferenceFailure: ((params: { preferenceKey: string; keys: string[]; value: unknown }) => boolean) | null = null;
+    removePreferenceKeysFailure: ((params: { preferenceKey: string; keys: string[] }) => boolean) | null = null;
+    kvGetFailure: ((key: string) => boolean) | null = null;
+    kvSetFailure: ((key: string, value: string) => boolean) | null = null;
 
     readonly EncryptUtils = {
         encrypt: async (text: string): Promise<string> => `enc:${Buffer.from(text, "utf8").toString("base64")}`,
@@ -165,10 +169,12 @@ export class FakeEnconvoNative {
 
     readonly KV = {
         get: async (key: string, defaultValue: string | null = null): Promise<string | null> => {
+            if (this.kvGetFailure?.(key)) throw new Error("kv_get_failed");
             const value = this.kv[key];
             return value === undefined ? defaultValue : value;
         },
         set: async (key: string, value: string): Promise<void> => {
+            if (this.kvSetFailure?.(key, String(value))) throw new Error("kv_set_failed");
             this.kv[key] = String(value);
         },
     };
@@ -197,6 +203,7 @@ export class FakeEnconvoNative {
             encrypt?: boolean;
             storeType?: string;
         }): Promise<Record<string, unknown>> => {
+            if (this.updatePreferenceFailure?.(params)) throw new Error("update_preference_failed");
             const config = (this.preferences[params.preferenceKey] ??= {});
             let value = params.value;
             if (params.encrypt && typeof value === "string" && value.length > 0) {
@@ -207,6 +214,7 @@ export class FakeEnconvoNative {
             return { ...config };
         },
         removePreferenceKeys: async (params: { preferenceKey: string; keys: string[] }): Promise<Record<string, unknown>> => {
+            if (this.removePreferenceKeysFailure?.(params)) throw new Error("remove_preference_keys_failed");
             const config = this.preferences[params.preferenceKey];
             if (!config) return {};
             delete config[params.keys[params.keys.length - 1]!];

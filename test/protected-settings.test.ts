@@ -24,8 +24,24 @@ class InstalledSdkSemanticsNative {
     updatePreferenceCalls = 0;
     removePreferenceCalls = 0;
     failUpdatePreferenceOn: number[] = [];
+    removePreferenceFailure: (() => boolean) | null = null;
     afterUpdatePreference: ((params: { value: unknown }) => void) | null = null;
+    kv: Record<string, string> = {};
+    kvGetFailure: ((key: string) => boolean) | null = null;
+    kvSetFailure: ((key: string, value: string) => boolean) | null = null;
     readonly declaredKeys = new Set(["bot_token"]);
+
+    readonly KV = {
+        get: async (key: string, defaultValue: string | null = null): Promise<string | null> => {
+            if (this.kvGetFailure?.(key)) throw new Error("kv_get_failed");
+            const value = this.kv[key];
+            return value === undefined ? defaultValue : value;
+        },
+        set: async (key: string, value: string): Promise<void> => {
+            if (this.kvSetFailure?.(key, String(value))) throw new Error("kv_set_failed");
+            this.kv[key] = String(value);
+        },
+    };
 
     readonly EncryptUtils = {
         encrypt: async (text: string): Promise<string> => `enc:${Buffer.from(text, "utf8").toString("base64")}`,
@@ -86,6 +102,7 @@ class InstalledSdkSemanticsNative {
         },
         removePreferenceKeys: async (params: { preferenceKey: string; keys: string[] }): Promise<Record<string, unknown>> => {
             this.removePreferenceCalls += 1;
+            if (this.removePreferenceFailure?.()) throw new Error("remove_preference_failed");
             const config = this.preferences[params.preferenceKey];
             if (!config) return {};
             delete config[params.keys[params.keys.length - 1]!];
@@ -257,4 +274,77 @@ test("legacy token update keeps the previous token on read-back failure and repl
     assert.equal(JSON.stringify(native.preferences).includes(NEXT_TOKEN), false);
     await settings.setToken(NEXT_TOKEN);
     assert.equal(await settings.getToken(), NEXT_TOKEN);
+});
+
+test("token guard save or read failure blocks token writes and reads without changing a verified token", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    const rawBefore = native.preferences[COMMAND_KEY]![key];
+    const updatesBefore = native.updatePreferenceCalls;
+
+    native.kvSetFailure = () => true;
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_guard_save_failed/);
+    assert.equal(native.updatePreferenceCalls, updatesBefore);
+    assert.equal(native.preferences[COMMAND_KEY]![key], rawBefore);
+    assert.equal(await settings.getToken(), SCOPED_TOKEN);
+    native.kvSetFailure = null;
+
+    native.kvGetFailure = () => true;
+    assert.equal(await settings.getToken(), null);
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_state_unreadable/);
+    assert.equal(native.updatePreferenceCalls, updatesBefore);
+    assert.equal(native.preferences[COMMAND_KEY]![key], rawBefore);
+    native.kvGetFailure = null;
+    assert.equal(await settings.getToken(), SCOPED_TOKEN);
+});
+
+test("unverifiable guard clear keeps the stored key readable but blocked until verified re-entry", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    native.kvSetFailure = (_key, value) => value === "";
+
+    await assert.rejects(
+        () => settings.setToken(NEXT_TOKEN),
+        (error: unknown) =>
+            error instanceof Error && error.message === "protected_token_guard_clear_failed",
+    );
+    const raw = native.preferences[COMMAND_KEY]![key];
+    assert.equal(typeof raw, "string");
+    assert.equal(await native.EncryptUtils.decrypt(String(raw)), NEXT_TOKEN);
+    assert.equal(await settings.getToken(), null);
+
+    native.kvSetFailure = null;
+    await settings.setToken(NEXT_TOKEN);
+    assert.equal(await settings.getToken(), NEXT_TOKEN);
+    assert.equal(JSON.stringify(native.kv).includes(NEXT_TOKEN), false);
+});
+
+test("failed first save with failed cleanup stays blocked even when the encrypted key remains readable", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    native.afterUpdatePreference = (params) => {
+        if (params.value === SCOPED_TOKEN) {
+            native.decryptFaults.push("wrong");
+            native.afterUpdatePreference = null;
+        }
+    };
+    native.removePreferenceFailure = () => true;
+
+    await assert.rejects(
+        () => settings.setToken(SCOPED_TOKEN),
+        /protected_token_storage_verification_failed_cleanup_failed/,
+    );
+    const raw = native.preferences[COMMAND_KEY]![key];
+    assert.equal(typeof raw, "string");
+    assert.equal(await native.EncryptUtils.decrypt(String(raw)), SCOPED_TOKEN);
+    assert.equal(await settings.getToken(), null);
+
+    native.removePreferenceFailure = null;
+    await settings.setToken(SCOPED_TOKEN);
+    assert.equal(await settings.getToken(), SCOPED_TOKEN);
 });
