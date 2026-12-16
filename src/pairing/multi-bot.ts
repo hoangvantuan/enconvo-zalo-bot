@@ -246,6 +246,52 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         return app.handleOperatorRequest(new Request(request.url, init));
     }
 
+    async handleWebhookRequest(request: Request): Promise<Response> {
+        if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
+        let url: URL;
+        try {
+            url = new URL(request.url);
+        } catch {
+            return json(400, { error: "invalid_request" });
+        }
+        const rawSelector = url.searchParams.get("botId");
+        let selector: string | null = null;
+        if (rawSelector !== null) {
+            const trimmed = rawSelector.trim();
+            if (!trimmed) return json(403, { error: "invalid_secret" });
+            selector = trimmed;
+        }
+        let discovered: DiscoveredBots;
+        try {
+            discovered = await this.discoverBots();
+        } catch {
+            return json(503, { error: "webhook_unavailable" });
+        }
+        const allIds = this.allBotIds(discovered);
+        let app: ZaloBotApp;
+        if (selector) {
+            if (discovered.legacyBotId === selector) {
+                app = await this.getLegacyApp();
+            } else if (discovered.scopedBotIds.includes(selector)) {
+                app = await this.getScopedApp(selector);
+            } else {
+                this.log("warn", "webhook_rejected", { reason: "unknown_bot" });
+                return json(403, { error: "invalid_secret" });
+            }
+        } else {
+            if (allIds.length === 0) return json(403, { error: "invalid_secret" });
+            if (allIds.length > 1) return json(400, { error: "bot_selection_required" });
+            const only = allIds[0]!;
+            app = discovered.legacyBotId === only ? await this.getLegacyApp() : await this.getScopedApp(only);
+        }
+        try {
+            return await app.handleWebhookRequest(request);
+        } catch {
+            this.log("warn", "webhook_processing_failed");
+            return json(503, { error: "intake_failed" });
+        }
+    }
+
     async handleOperatorRequest(request: Request): Promise<Response> {
         const url = new URL(request.url);
         const pathname = url.pathname;

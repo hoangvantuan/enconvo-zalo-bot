@@ -1,5 +1,23 @@
 import type { VerifiedBot } from "./types.ts";
 
+export interface WebhookVerification {
+    ok: boolean;
+    url: string;
+    outcome: string;
+    hint: string;
+}
+
+export interface WebhookInfo {
+    url: string;
+    updatedAt: number | null;
+}
+
+export interface SetWebhookResult {
+    url: string;
+    updatedAt: number | null;
+    verification: WebhookVerification | null;
+}
+
 export class ZaloApiError extends Error {
     readonly code: string;
     readonly safeDetail: string;
@@ -43,10 +61,40 @@ export class ZaloBotApi {
         };
     }
 
-    async getWebhookInfo(token: string, signal?: AbortSignal): Promise<{ url: string }> {
+    async getWebhookInfo(token: string, signal?: AbortSignal): Promise<WebhookInfo> {
         const result = await this.call(token, "getWebhookInfo", {}, signal, this.requestTimeoutMs);
-        const url = isRecord(result) && typeof result.url === "string" ? result.url : "";
-        return { url };
+        if (!isRecord(result) || typeof result.url !== "string") {
+            throw new ZaloApiError("invalid_response", "getWebhookInfo did not return a webhook url");
+        }
+        const updatedAt = typeof result.updated_at === "number" ? result.updated_at : null;
+        return { url: result.url, updatedAt };
+    }
+
+    async setWebhook(token: string, url: string, secretToken: string): Promise<SetWebhookResult> {
+        const result = await this.call(
+            token,
+            "setWebhook",
+            { url, secret_token: secretToken },
+            undefined,
+            this.requestTimeoutMs,
+        );
+        if (!isRecord(result) || typeof result.url !== "string" || result.url.length === 0) {
+            throw new ZaloApiError("invalid_response", "setWebhook did not return the registered webhook url");
+        }
+        return {
+            url: result.url,
+            updatedAt: typeof result.updated_at === "number" ? result.updated_at : null,
+            verification: parseVerification(result.verification),
+        };
+    }
+
+    async deleteWebhook(token: string): Promise<WebhookInfo> {
+        const result = await this.call(token, "deleteWebhook", {}, undefined, this.requestTimeoutMs);
+        if (!isRecord(result)) return { url: "", updatedAt: null };
+        return {
+            url: typeof result.url === "string" ? result.url : "",
+            updatedAt: typeof result.updated_at === "number" ? result.updated_at : null,
+        };
     }
 
     async sendMessage(token: string, chatId: string, text: string): Promise<unknown> {
@@ -118,4 +166,14 @@ function errorMessage(error: unknown): string {
 function redact(text: string, token: string): string {
     if (!token) return text;
     return text.split(token).join("[redacted]").split(encodeURIComponent(token)).join("[redacted]");
+}
+
+function parseVerification(raw: unknown): WebhookVerification | null {
+    if (!isRecord(raw) || typeof raw.ok !== "boolean") return null;
+    return {
+        ok: raw.ok,
+        url: typeof raw.url === "string" ? raw.url : "",
+        outcome: typeof raw.outcome === "string" ? raw.outcome.slice(0, 120) : "",
+        hint: typeof raw.hint === "string" ? raw.hint.slice(0, 300) : "",
+    };
 }

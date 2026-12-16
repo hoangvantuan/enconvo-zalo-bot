@@ -27,6 +27,23 @@ export interface ActivePairingCode {
     expiresAt: number;
 }
 
+export interface WebhookConfig {
+    url: string;
+    secret: string;
+    updatedAt: number;
+    verificationOutcome: string | null;
+}
+
+export interface WebhookStatus {
+    configured: boolean;
+    active: boolean;
+    url: string | null;
+    verificationOutcome: string | null;
+    lastError: string | null;
+    processedEvents: number;
+    lastEventAt: number | null;
+}
+
 export interface NormalizedInboundMessage {
     eventName: string;
     messageId: string;
@@ -56,6 +73,7 @@ export interface PersistedState {
     usedCodeHashes: string[];
     /** True while the operator expects polling to run, including across host restarts. */
     pollingDesired: boolean;
+    webhook: WebhookConfig | null;
 }
 
 export type LogEntry = {
@@ -81,6 +99,8 @@ export interface OperatorStatus {
         lastError: string | null;
         processedUpdates: number;
     };
+    webhook: WebhookStatus;
+    intakeMode: "webhook" | "polling" | "none";
     pairing: ActivePairingCode | null;
     pendingOwner: PendingOwnerCandidate | null;
     owner: OwnerRecord | null;
@@ -89,6 +109,7 @@ export interface OperatorStatus {
 
 export interface ZaloBotApp {
     handleOperatorRequest(request: Request): Promise<Response>;
+    handleWebhookRequest(request: Request): Promise<Response>;
     close(): Promise<void>;
     getAuthorizationSnapshot?(): Promise<{ bot: VerifiedBot | null; owner: OwnerRecord | null }>;
     getProtectedToken?(): Promise<string | null>;

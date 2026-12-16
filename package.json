@@ -24,7 +24,7 @@
     {
       "name": "zalo_bot",
       "title": "Zalo Bot",
-      "description": "Show Zalo Bot pairing and polling status. Set the official Zalo Bot token in protected settings; operator actions use the private Local API route zalo_bot/operator.",
+      "description": "Show Zalo Bot pairing, authenticated webhook receiver and deliberate polling status. Set the official Zalo Bot token in protected settings; operator actions use the private Local API route zalo_bot/operator.",
       "commandType": "command",
       "mode": "no-view",
       "preferences": [

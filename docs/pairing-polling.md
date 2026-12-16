@@ -35,6 +35,9 @@ Import from `src/pairing/index.ts`.
   conflicts.
 - `createZaloBotApp` accepts:
   - `zaloBaseUrl` — official Zalo Bot Platform API base or a service double.
+- The app also exposes `handleWebhookRequest(request)` for the receiver route,
+  enforcing the per-bot secret, payload shape, verified bot identity and the
+  shared single-consumer lease before durable intake.
   - `dataDir` — directory for the single-listener lease file.
   - `protectedSettings` — required protected token adapter.
   - `stateStore` — required durable state adapter.
@@ -57,7 +60,9 @@ token. Mutating routes serialize state changes.
 | --- | --- | --- |
 | `POST` | `/operator/token` | Body `{ token }`. Calls `getMe` first; stores the token only after verification and displays the verified bot identity. |
 | `GET` | `/operator/status` | Shows verified bot identity, `tokenConfigured`, polling state (`running`, `conflict`, redacted `lastError`, `processedUpdates`), active pairing code, pending candidate and verified Bot owner. |
-| `POST` | `/operator/polling/start` | Acquires the single-listener lease and calls `getWebhookInfo`. Refuses with `409 webhook_conflict` when a webhook exists (never deletes or replaces it) and `409 listener_conflict` when another listener holds the lease. Persists the operator's polling intent. |
+| `POST` | `/operator/webhook/start` | Body `{ url, replaceExisting? }`. Requires a verified bot token, HTTPS public URL, and explicit `replaceExisting: true` before replacing any existing Zalo webhook. Generates and encrypts a per-bot secret, calls `setWebhook`, verifies the returned URL and verification result, and keeps polling stopped. |
+| `POST` | `/operator/webhook/stop` | Calls `deleteWebhook` only when Zalo's current webhook matches this bot's stored URL, then clears local webhook state and releases the consumer lease. Never deletes an unrelated webhook. |
+| `POST` | `/operator/polling/start` | Acquires the single-listener lease and calls `getWebhookInfo`. Refuses with `409 webhook_conflict` when a webhook exists (never deletes or replaces it), when local webhook mode is active, and `409 listener_conflict` when another listener holds the lease. Persists the operator's polling intent. |
 | `POST` | `/operator/polling/restore` | Used by host startup. Restores polling only when polling was previously running; refuses webhook/listener conflicts without replacing anything. |
 | `POST` | `/operator/polling/stop` | Stops the poll loop and releases the listener lease; clears polling intent and keeps the token and pairing state. |
 | `POST` | `/operator/pairing/start` | Creates an 8-character single-use code shown in the operator interface. Refuses when the bot is not configured or an owner is already paired. |
@@ -91,6 +96,8 @@ The adapter follows the official Bot Platform HTTP API:
 
 - `POST {baseUrl}/bot{token}/getMe`
 - `POST {baseUrl}/bot{token}/getWebhookInfo`
+- `POST {baseUrl}/bot{token}/setWebhook` with `{ url, secret_token }` (secret 8–256 characters)
+- `POST {baseUrl}/bot{token}/deleteWebhook`
 - `POST {baseUrl}/bot{token}/getUpdates` with `{ timeout }`
 
 A non-empty `getWebhookInfo.result.url` is a webhook conflict. Polling requires
@@ -117,14 +124,18 @@ and `package.json`:
   `getMe` and verified encrypted read-back clears the guard. The default Zalo
   API base is the official `https://bot-api.zaloplatforms.com`.
 - The private Local API route `zalo_bot/operator` mounts `handleOperatorRequest`
-  without starting `startOperatorServer`. `zalo_bot/confirm_owner` calls
-  `confirmPendingOwnerInEnconvo`, and `lifecycle.onApiServerStarted` calls
-  `restorePollingOnHostStartup` through `zalo_bot/on_api_server_started`.
+  without starting `startOperatorServer`. `zalo_bot/webhook` is the dedicated
+  authenticated webhook receiver (`handleWebhookRequest`); it accepts only POST
+  with the configured `X-Bot-Api-Secret-Token` and does not expose operator
+  actions. `zalo_bot/confirm_owner` calls `confirmPendingOwnerInEnconvo`, and
+  `lifecycle.onApiServerStarted` calls `restorePollingOnHostStartup` through
+  `zalo_bot/on_api_server_started`.
 - The runtime is shared by the bundled route files through a `globalThis` slot
   because Enconvo bundles each route separately in the Local API server process.
 - #5 and later intake: supply `onAuthorizedMessage` to consume verified owner
   private messages. Unauthorized, group and pairing traffic does not call it;
-  the plugin leaves the port unset until that intake exists.
+  intake rejects malformed payloads and stores accepted events in the existing
+  SQLite inbox before acknowledging the webhook.
 - Persistence: protected token lives in Enconvo preferences; pairing and owner
   state live encrypted in Enconvo KV; only the single-listener lease lives under
   `dataDir`.
@@ -152,7 +163,7 @@ Run:
 npm test
 ```
 
-This runs `test/pairing-polling.test.ts`, `test/multi-bot.test.ts`, `test/conversation-isolation.test.ts`, `test/private-conversation-flow.test.ts`, `test/private-recovery-controls.test.ts`, `test/sdk-context.test.ts`, `test/compatibility/*.test.ts` and `test/plugin-integration.test.ts`. The multi-bot suite runs two fake bots with token-scoped update queues, verifies verified-`getMe` selection, cross-code rejection, per-bot owner confirmation, per-bot listener locks, restart restore and one-bot disconnect without affecting the other, and verifies legacy single-bot data is untouched when another bot is added. The conversation isolation suite uses the same Agent across bots/chats, same chat id across bots, two chats on one bot and even the same Project, proving distinct host sessions/histories, Memory-disabled enforcement, native API usage, rebind isolation and fail-closed blocks for missing Memory/permission/session/Agent evidence. The SDK
+This runs `test/pairing-polling.test.ts`, `test/multi-bot.test.ts`, `test/conversation-isolation.test.ts`, `test/private-conversation-flow.test.ts`, `test/private-recovery-controls.test.ts`, `test/webhook-mode.test.ts`, `test/sdk-context.test.ts`, `test/compatibility/*.test.ts` and `test/plugin-integration.test.ts`. The webhook-mode suite drives the plugin runtime through the private receiver route with fake Zalo and Enconvo boundaries; it covers the HTTPS `setWebhook` payload, secret/payload rejection, owner/pairing/group/outsider checks, webhook conflict and explicit replacement, single-consumer mode switching/restart, two bots, storage failure before acknowledgment, duplicate `/new` and Maintenance handling, and replay across both transports with one Agent call and one reply. Real public HTTPS ingress, the target Enconvo host listener and live Zalo verification remain unverified until the target-host gate runs. The multi-bot suite runs two fake bots with token-scoped update queues, verifies verified-`getMe` selection, cross-code rejection, per-bot owner confirmation, per-bot listener locks, restart restore and one-bot disconnect without affecting the other, and verifies legacy single-bot data is untouched when another bot is added. The conversation isolation suite uses the same Agent across bots/chats, same chat id across bots, two chats on one bot and even the same Project, proving distinct host sessions/histories, Memory-disabled enforcement, native API usage, rebind isolation and fail-closed blocks for missing Memory/permission/session/Agent evidence. The SDK
 context suite builds isolated route bundles and loads them through the installed
 SDK `Router` in a worker with the `api|local_server` `workerData` and a
 `parentPort` native-channel double; it verifies token sealing, KV, Alert

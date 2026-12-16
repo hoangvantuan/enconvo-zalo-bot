@@ -7,6 +7,7 @@ import path from "node:path";
 import confirmOwnerRoute from "../../src/api/confirm_owner.ts";
 import onApiServerStartedRoute from "../../src/api/on_api_server_started.ts";
 import operatorRoute from "../../src/api/operator.ts";
+import webhookRoute from "../../src/api/webhook.ts";
 import {
     createZaloBotPluginRuntime,
     setZaloBotPluginRuntime,
@@ -27,6 +28,7 @@ export type FakeBotAccount = {
     accountType?: string;
     canJoinGroups?: boolean;
     webhookUrl?: string;
+    webhookSecret?: string;
 };
 
 export type RecordedZaloCall = { method: string; token: string; body: any };
@@ -56,6 +58,7 @@ export class FakeMultiZalo {
     updates = new Map<string, any[]>();
     getUpdatesErrors = new Map<string, string>();
     sendMessageBehavior: FakeSendMessageBehavior | null = null;
+    setWebhookVerificationOk = true;
 
     addBot(account: FakeBotAccount): void {
         this.bots.set(account.token, {
@@ -63,6 +66,7 @@ export class FakeMultiZalo {
             canJoinGroups: false,
             accountName: `bot.${account.botId}`,
             webhookUrl: "",
+            webhookSecret: "",
             ...account,
         });
         this.updates.set(account.token, []);
@@ -106,7 +110,46 @@ export class FakeMultiZalo {
                 return;
             }
             if (method === "getWebhookInfo") {
-                send({ ok: true, result: { url: bot.webhookUrl ?? "" } });
+                send({ ok: true, result: { url: bot.webhookUrl ?? "", updated_at: Date.now() } });
+                return;
+            }
+            if (method === "setWebhook") {
+                const url = typeof body?.url === "string" ? body.url : "";
+                const secret = typeof body?.secret_token === "string" ? body.secret_token : "";
+                if (!/^https:\/\//.test(url) || secret.length < 8 || secret.length > 256) {
+                    send({ ok: false, error: "invalid_webhook_parameters" });
+                    return;
+                }
+                bot.webhookUrl = url;
+                bot.webhookSecret = secret;
+                send({
+                    ok: true,
+                    result: {
+                        url,
+                        updated_at: Date.now(),
+                        verification: {
+                            ok: this.setWebhookVerificationOk,
+                            url,
+                            outcome: this.setWebhookVerificationOk ? "webhook.ok" : "webhook.http.403",
+                            hint: this.setWebhookVerificationOk
+                                ? "Your endpoint responded successfully."
+                                : "Your server or CDN rejected the request with 403.",
+                        },
+                    },
+                });
+                return;
+            }
+            if (method === "deleteWebhook") {
+                bot.webhookUrl = "";
+                bot.webhookSecret = "";
+                send({ ok: true, result: { url: "", updated_at: Date.now() } });
+                return;
+            }
+            if (method === "testWebhook") {
+                send({
+                    ok: true,
+                    result: { ok: true, url: bot.webhookUrl ?? "", outcome: "webhook.ok", hint: "Your endpoint responded successfully." },
+                });
                 return;
             }
             if (method === "getUpdates") {
@@ -299,6 +342,7 @@ export type MultiHarness = {
     outcomes: ConversationOutcome[];
     logs: LogEntry[];
     call: (params: Record<string, unknown>) => Promise<{ status: number; body: any; headers: Headers }>;
+    webhook: (request: Request) => Promise<{ status: number; body: any; headers: Headers }>;
     startup: () => Promise<{ status: number; body: any }>;
     confirmOwner: (body?: Record<string, unknown>) => Promise<{ status: number; body: any }>;
     stop: () => Promise<void>;
@@ -313,6 +357,7 @@ export async function startMultiHarness(options: {
     inboxProcessing?: "auto" | "paused";
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
+    inboxPath?: string;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -324,6 +369,7 @@ export async function startMultiHarness(options: {
         dataDir,
         host: options.host,
         inboxProcessing: options.inboxProcessing,
+        inboxPath: options.inboxPath,
         deliveryRetryBaseMs: options.deliveryRetryBaseMs,
         deliveryMaxAttempts: options.deliveryMaxAttempts,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
@@ -352,6 +398,11 @@ export async function startMultiHarness(options: {
                 body: JSON.stringify(params),
             }),
         );
+        return read(response);
+    };
+    const webhook: MultiHarness["webhook"] = async (request) => {
+        install();
+        const response = await webhookRoute(request);
         return read(response);
     };
     const startup: MultiHarness["startup"] = async () => {
@@ -383,6 +434,7 @@ export async function startMultiHarness(options: {
         outcomes,
         logs,
         call,
+        webhook,
         startup,
         confirmOwner,
         stop: async () => {

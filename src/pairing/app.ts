@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createHash, randomInt, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { ListenerLease } from "./lease.ts";
 import { PollingRunner } from "./poller.ts";
@@ -73,6 +73,9 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
     }
 
     let processedUpdates = 0;
+    let webhookProcessedEvents = 0;
+    let webhookLastEventAt: number | null = null;
+    let webhookLastError: string | null = null;
     const polling = new PollingRunner({
         zalo,
         lease,
@@ -95,12 +98,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         state = draft;
     }
 
-    async function handleInboundUpdate(update: unknown): Promise<void> {
-        const message = normalizeInboundMessage(update);
-        if (!message) {
-            log("info", "update_ignored", { reason: "unsupported_event" });
-            return;
-        }
+    async function handleMessage(message: NormalizedInboundMessage): Promise<void> {
         const isTextEvent = message.eventName === "message.text.received" && message.text !== null;
         const normalizedText = isTextEvent ? normalizeCode(message.text ?? "") : null;
         const textHash = normalizedText ? hashCode(normalizedText) : null;
@@ -185,6 +183,15 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         log("info", "pairing_candidate_pending");
     }
 
+    async function handleInboundUpdate(update: unknown): Promise<void> {
+        const message = normalizeInboundMessage(update);
+        if (!message) {
+            log("info", "update_ignored", { reason: "unsupported_event" });
+            return;
+        }
+        await handleMessage(message);
+    }
+
     async function status(): Promise<OperatorStatus> {
         const token = await settings.getToken().catch(() => null);
         const botId = state.bot?.id ?? options.expectedBotId ?? null;
@@ -198,6 +205,16 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 lastError: polling.lastError,
                 processedUpdates,
             },
+            webhook: {
+                configured: state.webhook !== null,
+                active: state.webhook !== null,
+                url: state.webhook?.url ?? null,
+                verificationOutcome: state.webhook?.verificationOutcome ?? null,
+                lastError: webhookLastError,
+                processedEvents: webhookProcessedEvents,
+                lastEventAt: webhookLastEventAt,
+            },
+            intakeMode: polling.isRunning || state.pollingDesired ? "polling" : state.webhook ? "webhook" : "none",
             pairing: state.pairing,
             pendingOwner: state.pendingOwner,
             owner: state.owner,
@@ -207,6 +224,299 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
 
     function log(level: LogEntry["level"], event: string, fields?: LogEntry["fields"]): void {
         logger({ level, event, ...(fields ? { fields } : {}) });
+    }
+
+    async function persistSnapshot(next: PersistedState): Promise<void> {
+        await store.save(next);
+        state = next;
+    }
+
+    async function rollbackWebhookFailure(
+        previousState: PersistedState,
+        clearWebhook: boolean,
+        wasPolling: boolean,
+        token: string,
+    ): Promise<void> {
+        const next = structuredClone(previousState);
+        if (clearWebhook) next.webhook = null;
+        try {
+            await persistSnapshot(next);
+        } catch {
+            state = next;
+        }
+        if (wasPolling && next.pollingDesired && !next.webhook) {
+            const restored = await polling.start(token).catch(() => null);
+            if (!restored || !restored.ok) await lease.release();
+        } else if (!next.webhook && !polling.isRunning) {
+            await lease.release();
+        }
+    }
+
+    async function startWebhook(request: Request): Promise<Response> {
+        const parsed = await parseJson(request);
+        if (!parsed.ok) return json(400, { error: "invalid_json" });
+        const body = isRecord(parsed.body) ? parsed.body : {};
+        if (typeof body.url !== "string" || body.url.trim().length === 0) {
+            return json(400, { error: "webhook_url_required" });
+        }
+        if (body.replaceExisting !== undefined && typeof body.replaceExisting !== "boolean") {
+            return json(400, { error: "invalid_request" });
+        }
+        const replaceExisting = body.replaceExisting === true;
+        return serialize(async () => {
+            const token = await settings.getToken().catch(() => null);
+            if (!token || !state.bot) {
+                return json(409, { error: "token_not_configured", status: await status() });
+            }
+            const targetUrl = normalizeWebhookUrl(body.url as string, state.bot.id);
+            if (!targetUrl) {
+                log("warn", "webhook_url_rejected");
+                return json(400, { error: "invalid_webhook_url", status: await status() });
+            }
+            let info;
+            try {
+                info = await zalo.getWebhookInfo(token);
+            } catch (error) {
+                const detail = error instanceof ZaloApiError ? error.safeDetail : "webhook check failed";
+                log("warn", "webhook_check_failed");
+                return json(502, {
+                    error: "webhook_check_failed",
+                    detail: redactDetail(detail, token),
+                    status: await status(),
+                });
+            }
+            const existingUrl = info.url.trim();
+            const alreadyActive = state.webhook !== null && state.webhook.url === targetUrl;
+            if (existingUrl.length > 0) {
+                if (alreadyActive && existingUrl === targetUrl && !replaceExisting) {
+                    if (!(await lease.acquire())) {
+                        log("warn", "webhook_listener_conflict");
+                        return json(409, { error: "listener_conflict", status: await status() });
+                    }
+                    return json(200, await status());
+                }
+                if (!replaceExisting) {
+                    log("warn", "webhook_conflict");
+                    return json(409, { error: "webhook_conflict", status: await status() });
+                }
+            }
+            const wasPolling = polling.isRunning;
+            if (wasPolling) await polling.stop();
+            if (!(await lease.acquire())) {
+                if (wasPolling) await polling.start(token).catch(() => null);
+                log("warn", "webhook_listener_conflict");
+                return json(409, { error: "listener_conflict", status: await status() });
+            }
+            const previousState = structuredClone(state);
+            const secret = generateWebhookSecret();
+            try {
+                await persistDraft((draft) => {
+                    draft.webhook = {
+                        url: targetUrl,
+                        secret,
+                        updatedAt: now(),
+                        verificationOutcome: null,
+                    };
+                    draft.pollingDesired = false;
+                });
+            } catch {
+                if (wasPolling) await polling.start(token).catch(() => null);
+                if (!wasPolling || !polling.isRunning) await lease.release();
+                log("warn", "webhook_state_save_failed");
+                return json(500, { error: "webhook_state_save_failed", status: await status() });
+            }
+            let result;
+            try {
+                result = await zalo.setWebhook(token, targetUrl, secret);
+            } catch (error) {
+                const detail = error instanceof ZaloApiError ? error.safeDetail : "webhook setup failed";
+                await rollbackWebhookFailure(previousState, previousState.webhook !== null, wasPolling, token);
+                log("warn", "webhook_setup_failed", { reason: error instanceof ZaloApiError ? error.code : "unknown" });
+                return json(502, {
+                    error: "webhook_setup_failed",
+                    detail: redactDetail(detail, token),
+                    status: await status(),
+                });
+            }
+            if (result.url !== targetUrl) {
+                try {
+                    await zalo.deleteWebhook(token);
+                } catch {
+                    void 0;
+                }
+                await rollbackWebhookFailure(previousState, true, wasPolling, token);
+                log("warn", "webhook_setup_failed", { reason: "url_mismatch" });
+                return json(502, {
+                    error: "webhook_setup_failed",
+                    detail: "registered webhook url did not match",
+                    status: await status(),
+                });
+            }
+            if (!result.verification || result.verification.ok !== true) {
+                try {
+                    await zalo.deleteWebhook(token);
+                } catch {
+                    void 0;
+                }
+                const outcome = result.verification?.outcome || "verification_unconfirmed";
+                await rollbackWebhookFailure(previousState, true, wasPolling, token);
+                log("warn", "webhook_verification_failed", { reason: outcome });
+                return json(502, {
+                    error: "webhook_verification_failed",
+                    outcome,
+                    status: await status(),
+                });
+            }
+            try {
+                await persistDraft((draft) => {
+                    if (draft.webhook && draft.webhook.url === targetUrl && draft.webhook.secret === secret) {
+                        draft.webhook.updatedAt = now();
+                        draft.webhook.verificationOutcome = result.verification?.outcome || null;
+                    }
+                });
+            } catch {
+                await rollbackWebhookFailure(previousState, true, wasPolling, token);
+                log("warn", "webhook_state_save_failed");
+                return json(500, { error: "webhook_state_save_failed", status: await status() });
+            }
+            log("info", "webhook_started");
+            return json(200, await status());
+        });
+    }
+
+    async function stopWebhook(): Promise<Response> {
+        return serialize(async () => {
+            const previous = structuredClone(state);
+            if (!previous.webhook) {
+                const current = await status();
+                return json(200, { ...current, deleted: false });
+            }
+            const token = await settings.getToken().catch(() => null);
+            let deleted = false;
+            let conflict = false;
+            let failureDetail: string | null = null;
+            if (token) {
+                try {
+                    const info = await zalo.getWebhookInfo(token);
+                    const existingUrl = info.url.trim();
+                    if (existingUrl.length > 0 && existingUrl === previous.webhook.url) {
+                        await zalo.deleteWebhook(token);
+                        deleted = true;
+                    } else if (existingUrl.length > 0) {
+                        conflict = true;
+                    }
+                } catch (error) {
+                    failureDetail = error instanceof ZaloApiError ? error.safeDetail : "webhook delete failed";
+                }
+            }
+            await persistDraft((draft) => {
+                draft.webhook = null;
+            });
+            if (!polling.isRunning) await lease.release();
+            if (conflict) {
+                log("warn", "webhook_stop_conflict");
+                return json(409, { error: "webhook_conflict", deleted: false, status: await status() });
+            }
+            if (failureDetail) {
+                log("warn", "webhook_stop_failed");
+                return json(502, {
+                    error: "webhook_cleanup_failed",
+                    detail: redactDetail(failureDetail, token ?? ""),
+                    deleted: false,
+                    status: await status(),
+                });
+            }
+            log("info", "webhook_stopped");
+            return json(200, { ...(await status()), deleted });
+        });
+    }
+
+    async function handleWebhook(request: Request): Promise<Response> {
+        if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
+        const config = state.webhook;
+        if (!config || !state.bot) {
+            log("warn", "webhook_rejected", { reason: "not_configured" });
+            return json(403, { error: "invalid_secret" });
+        }
+        let requestUrl: URL;
+        try {
+            requestUrl = new URL(request.url);
+        } catch {
+            return json(400, { error: "invalid_request" });
+        }
+        const selectedBot = requestUrl.searchParams.get("botId");
+        if (selectedBot !== null && selectedBot !== state.bot.id) {
+            log("warn", "webhook_rejected", { reason: "bot_mismatch" });
+            return json(403, { error: "invalid_secret" });
+        }
+        const provided = request.headers.get("x-bot-api-secret-token");
+        if (!provided || !secretsEqual(provided, config.secret)) {
+            log("warn", "webhook_rejected", { reason: "invalid_secret" });
+            return json(403, { error: "invalid_secret" });
+        }
+        const token = await settings.getToken().catch(() => null);
+        if (!token) {
+            log("warn", "webhook_rejected", { reason: "token_unavailable" });
+            return json(503, { error: "token_unavailable" });
+        }
+        const declaredLength = request.headers.get("content-length");
+        if (declaredLength !== null) {
+            const length = Number(declaredLength);
+            if (Number.isFinite(length) && length > MAX_WEBHOOK_BODY_BYTES) {
+                return json(413, { error: "payload_too_large" });
+            }
+        }
+        let rawText: string;
+        try {
+            rawText = await request.text();
+        } catch {
+            return json(400, { error: "invalid_json" });
+        }
+        if (Buffer.byteLength(rawText, "utf8") > MAX_WEBHOOK_BODY_BYTES) {
+            return json(413, { error: "payload_too_large" });
+        }
+        if (rawText.trim().length === 0) {
+            return json(200, { ok: true });
+        }
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(rawText);
+        } catch {
+            return json(400, { error: "invalid_json" });
+        }
+        if (isRecord(parsed) && Object.keys(parsed).length === 0) {
+            return json(200, { ok: true });
+        }
+        const message = validateWebhookPayload(parsed);
+        if (!message) {
+            log("warn", "webhook_rejected", { reason: "invalid_payload" });
+            return json(400, { error: "invalid_payload" });
+        }
+        try {
+            await serialize(async () => {
+                if (!state.webhook || state.webhook.secret !== config.secret) {
+                    throw new WebhookRejectedError("not_configured");
+                }
+                if (!(await lease.acquire())) throw new WebhookRejectedError("listener_conflict");
+                await handleMessage(message);
+                webhookProcessedEvents += 1;
+                webhookLastEventAt = now();
+                webhookLastError = null;
+            });
+        } catch (error) {
+            if (error instanceof WebhookRejectedError) {
+                if (error.code === "listener_conflict") {
+                    log("warn", "webhook_rejected", { reason: "listener_conflict" });
+                    return json(503, { error: "listener_conflict" });
+                }
+                log("warn", "webhook_rejected", { reason: "not_configured" });
+                return json(403, { error: "invalid_secret" });
+            }
+            webhookLastError = "intake_failed";
+            log("warn", "webhook_processing_failed");
+            return json(503, { error: "intake_failed" });
+        }
+        return json(200, { ok: true });
     }
 
     async function handle(request: Request): Promise<Response> {
@@ -270,6 +580,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                         draft.owner = null;
                         draft.pairing = null;
                         draft.pendingOwner = null;
+                        draft.webhook = null;
                     }
                 });
                 log("info", "token_verified");
@@ -278,6 +589,10 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         }
         if (request.method === "POST" && pathname === "/operator/polling/start") {
             return serialize(async () => {
+                if (state.webhook) {
+                    log("warn", "polling_refused", { reason: "webhook_conflict" });
+                    return json(409, { error: "webhook_conflict", status: await status() });
+                }
                 const token = await settings.getToken().catch(() => null);
                 if (!token || !state.bot) return json(409, { error: "token_not_configured", status: await status() });
                 const result = await polling.start(token);
@@ -328,11 +643,26 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 return json(200, await status());
             });
         }
+        if (request.method === "POST" && pathname === "/operator/webhook/start") {
+            return startWebhook(request);
+        }
+        if (request.method === "POST" && pathname === "/operator/webhook/stop") {
+            return stopWebhook();
+        }
         if (request.method === "POST" && pathname === "/operator/disconnect") {
             await polling.stop();
             polling.conflict = null;
             polling.lastError = null;
             return serialize(async () => {
+                const previousToken = await settings.getToken().catch(() => null);
+                if (previousToken && state.webhook) {
+                    try {
+                        const info = await zalo.getWebhookInfo(previousToken);
+                        if (info.url.trim() === state.webhook.url) await zalo.deleteWebhook(previousToken);
+                    } catch {
+                        log("warn", "webhook_cleanup_failed");
+                    }
+                }
                 await settings.deleteToken();
                 await persistDraft((draft) => {
                     draft.bot = null;
@@ -340,6 +670,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                     draft.pairing = null;
                     draft.pendingOwner = null;
                     draft.pollingDesired = false;
+                    draft.webhook = null;
                 });
                 log("info", "disconnected");
                 return json(200, await status());
@@ -412,6 +743,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
 
     return {
         handleOperatorRequest: handle,
+        handleWebhookRequest: handleWebhook,
         async close() {
             await polling.stop();
             await queue;
@@ -505,4 +837,112 @@ function generatePairingCode(usedHashes: string[]): string {
 
 function isRecord(value: unknown): value is Record<string, any> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+class WebhookRejectedError extends Error {
+    readonly code: string;
+
+    constructor(code: string) {
+        super(code);
+        this.name = "WebhookRejectedError";
+        this.code = code;
+    }
+}
+
+const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const WEBHOOK_EVENTS = new Set([
+    "message.text.received",
+    "message.image.received",
+    "message.sticker.received",
+    "message.voice.received",
+    "message.file.received",
+    "message.link.received",
+    "message.unsupported.received",
+]);
+
+function generateWebhookSecret(): string {
+    return randomBytes(32).toString("base64url");
+}
+
+function secretsEqual(left: string, right: string): boolean {
+    const leftHash = createHash("sha256").update(left, "utf8").digest();
+    const rightHash = createHash("sha256").update(right, "utf8").digest();
+    return timingSafeEqual(leftHash, rightHash);
+}
+
+function normalizeWebhookUrl(raw: string, botId: string): string | null {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 2048) return null;
+    let url: URL;
+    try {
+        url = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (url.protocol !== "https:") return null;
+    if (url.username || url.password || url.hash) return null;
+    if (!url.hostname || isPrivateWebhookHost(url.hostname)) return null;
+    const selectors = url.searchParams.getAll("botId");
+    if (selectors.length > 1) return null;
+    if (selectors.length === 1 && selectors[0] !== botId) return null;
+    url.searchParams.set("botId", botId);
+    return url.toString();
+}
+
+function isPrivateWebhookHost(hostname: string): boolean {
+    const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+    if (host.includes(":")) {
+        return host === "::1" || host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:");
+    }
+    const parts = host.split(".");
+    if (parts.length === 4 && parts.every((part) => /^\d+$/.test(part))) {
+        const numbers = parts.map(Number);
+        const first = numbers[0]!;
+        const second = numbers[1]!;
+        if (numbers.some((value) => value < 0 || value > 255)) return true;
+        return (
+            first === 0 ||
+            first === 10 ||
+            first === 127 ||
+            (first === 169 && second === 254) ||
+            (first === 172 && second >= 16 && second <= 31) ||
+            (first === 192 && second === 168)
+        );
+    }
+    return false;
+}
+
+function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
+    if (!isRecord(raw)) return null;
+    if (typeof raw.event_name !== "string" || !WEBHOOK_EVENTS.has(raw.event_name)) return null;
+    const message = raw.message;
+    if (!isRecord(message)) return null;
+    const from = message.from;
+    const chat = message.chat;
+    if (!isRecord(from) || !isRecord(chat)) return null;
+    if (typeof message.message_id !== "string" || message.message_id.trim().length === 0 || message.message_id.length > 256) {
+        return null;
+    }
+    if (typeof message.date !== "number" || !Number.isFinite(message.date) || message.date < 0) return null;
+    if (typeof from.id !== "string" || from.id.trim().length === 0 || from.id.length > 256) return null;
+    if (typeof from.display_name !== "string" || from.display_name.length > 512) return null;
+    if (typeof from.is_bot !== "boolean") return null;
+    if (typeof chat.id !== "string" || chat.id.trim().length === 0 || chat.id.length > 256) return null;
+    if (chat.chat_type !== "PRIVATE" && chat.chat_type !== "GROUP") return null;
+    if (raw.event_name === "message.text.received" && typeof message.text !== "string") return null;
+    if (message.text !== undefined && typeof message.text !== "string") return null;
+    if (typeof message.text === "string" && message.text.length > 200_000) return null;
+    return {
+        eventName: raw.event_name,
+        messageId: message.message_id,
+        date: message.date,
+        from: {
+            id: from.id,
+            displayName: from.display_name.length > 0 ? from.display_name : from.id,
+            isBot: from.is_bot,
+        },
+        chat: { id: chat.id, type: chat.chat_type },
+        text: typeof message.text === "string" ? message.text : null,
+    };
 }

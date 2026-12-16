@@ -9,6 +9,8 @@ interface OperatorParams {
         | "polling/start"
         | "polling/restore"
         | "polling/stop"
+        | "webhook/start"
+        | "webhook/stop"
         | "pairing/start"
         | "pairing/confirm"
         | "pairing/reject"
@@ -25,6 +27,10 @@ interface OperatorParams {
     botId?: string;
     /** Official Zalo Bot token for the `token` action. */
     token?: string;
+    /** Public HTTPS receiver URL for `webhook/start`. */
+    url?: string;
+    /** Explicit approval to replace an existing Zalo webhook for `webhook/start`. */
+    replaceExisting?: boolean;
     /** Pending candidate id for `pairing/confirm` and `pairing/reject`. */
     candidateId?: string;
     /** Pending Zalo user id that must match the candidate for `pairing/confirm`. */
@@ -61,7 +67,9 @@ type BodyKey =
     | "messageId"
     | "chunkIndex"
     | "outcome"
-    | "receiptId";
+    | "receiptId"
+    | "url"
+    | "replaceExisting";
 
 type ActionRoute = {
     method: "GET" | "POST";
@@ -75,6 +83,8 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "polling/start": { method: "POST", path: "/operator/polling/start" },
     "polling/restore": { method: "POST", path: "/operator/polling/restore" },
     "polling/stop": { method: "POST", path: "/operator/polling/stop" },
+    "webhook/start": { method: "POST", path: "/operator/webhook/start", bodyKeys: ["url", "replaceExisting"] },
+    "webhook/stop": { method: "POST", path: "/operator/webhook/stop" },
     "pairing/start": { method: "POST", path: "/operator/pairing/start" },
     "pairing/confirm": { method: "POST", path: "/operator/pairing/confirm", bodyKeys: ["candidateId", "userId"] },
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },

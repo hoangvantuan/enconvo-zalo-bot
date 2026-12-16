@@ -53,6 +53,8 @@ export interface ZaloBotPluginRuntimeOptions {
 
 export interface ZaloBotPluginRuntime {
     app: ZaloBotApp;
+    /** Handles an authenticated inbound Zalo webhook request. */
+    handleWebhookRequest(request: Request): Promise<Response>;
     /** Restores polling on the Enconvo plugin startup lifecycle hook, per bot. */
     restorePollingOnStartup(): Promise<Response>;
     /** Shows the pending identity in Enconvo for the selected bot and confirms only on explicit confirm. */
@@ -110,12 +112,14 @@ export async function createZaloBotPluginRuntime(
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),
+        handleWebhookRequest: (request) => multi.handleWebhookRequest(request),
         close: async () => {
             await multi.close();
         },
     };
     return {
         app,
+        handleWebhookRequest: (request) => multi.handleWebhookRequest(request),
         restorePollingOnStartup: () => multi.restorePollingOnStartup(),
         confirmPendingOwner: (botId?: string) => multi.confirmPendingOwner(botId),
         close: (closeOptions) => multi.close(closeOptions),

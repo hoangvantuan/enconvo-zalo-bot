@@ -1,4 +1,4 @@
-import type { PersistedState } from "./types.ts";
+import type { PersistedState, WebhookConfig } from "./types.ts";
 
 export function emptyState(): PersistedState {
     return {
@@ -9,6 +9,7 @@ export function emptyState(): PersistedState {
         pendingOwner: null,
         usedCodeHashes: [],
         pollingDesired: false,
+        webhook: null,
     };
 }
 
@@ -22,6 +23,8 @@ export function normalizeState(raw: unknown): PersistedState {
     const base = emptyState();
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
     const value = raw as Partial<PersistedState>;
+    const pollingDesired = value.pollingDesired === true;
+    const webhook = normalizeWebhook(value.webhook);
     return {
         ...base,
         bot: value.bot ?? null,
@@ -31,7 +34,23 @@ export function normalizeState(raw: unknown): PersistedState {
         usedCodeHashes: Array.isArray(value.usedCodeHashes)
             ? value.usedCodeHashes.filter((item): item is string => typeof item === "string")
             : [],
-        pollingDesired: value.pollingDesired === true,
+        pollingDesired,
+        webhook: pollingDesired ? null : webhook,
+    };
+}
+
+function normalizeWebhook(raw: unknown): WebhookConfig | null {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    const value = raw as Partial<WebhookConfig>;
+    if (typeof value.url !== "string" || value.url.trim().length === 0) return null;
+    if (typeof value.secret !== "string" || value.secret.length < 8 || value.secret.length > 256) return null;
+    if (typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt)) return null;
+    if (value.verificationOutcome !== null && typeof value.verificationOutcome !== "string") return null;
+    return {
+        url: value.url,
+        secret: value.secret,
+        updatedAt: value.updatedAt,
+        verificationOutcome: value.verificationOutcome ?? null,
     };
 }
 
