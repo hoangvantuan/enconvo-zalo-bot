@@ -66,6 +66,10 @@ async function resume(
     });
 }
 
+function isSessionCreateCall(call: { route: string }): boolean {
+    return call.route === "search/create_chat_session" || call.route === "api/search/create_chat_session";
+}
+
 test("separate Memory read/write defaults are both off", () => {
     assert.deepEqual(DEFAULT_MEMORY_POLICY, { read: false, write: false });
     assert.notEqual(DEFAULT_MEMORY_POLICY, undefined);
@@ -124,6 +128,7 @@ test("resolves Workspace, Project, agent, tools, sources and Memory policy, then
 
     const creates = host.sessionCalls();
     assert.equal(creates.length, 1);
+    assert.equal(creates[0]!.route, "api/search/create_chat_session");
     assert.equal(creates[0]!.params.projectId, "proj-isolated");
     assert.equal(creates[0]!.params.extensionName, "chat_with_ai");
     assert.equal(creates[0]!.params.commandName, "chat_command");
@@ -204,7 +209,7 @@ test("resumes the same Project session after a worker restart and a UI Project s
     assert.equal(followUpAnswer.includes("OTHER-PROJECT-FACT"), false);
     assert.equal(host.sessions.get(sessionId)?.projectId, "proj-isolated");
 
-    assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "search/create_chat_session"), false);
+    assert.equal(host.calls.slice(callsAfterStart).some(isSessionCreateCall), false);
     assert.deepEqual(isActivationAllowed(second, { hostVersion: "2.5.12", pluginVersion: "0.1.0" }), {
         allowed: true,
     });
@@ -235,7 +240,7 @@ test("blocks resume when the checkpoint cannot verify host session history", asy
     assert.equal(second.reason, "session_history_unverified");
     assert.equal(second.assertions.sessionContinued, false);
     assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "agent/call"), false);
-    assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "search/create_chat_session"), false);
+    assert.equal(host.calls.slice(callsAfterStart).some(isSessionCreateCall), false);
 
     const status = await runCompatibilityCheck(runtimeFor(host, stateFile), { action: "status" });
     assert.equal(status.result, "blocked");
@@ -258,7 +263,7 @@ test("blocks an uncorrelated follow-up and persists the block without retrying",
     assert.equal(second.assertions.sessionContinued, false);
     const firstResumeCalls = host.calls.length;
     assert.equal(firstResumeCalls - callsAfterStart > 0, true);
-    assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "search/create_chat_session"), false);
+    assert.equal(host.calls.slice(callsAfterStart).some(isSessionCreateCall), false);
 
     const status = await runCompatibilityCheck(runtimeFor(host, stateFile), { action: "status" });
     assert.equal(status.result, "blocked");
@@ -431,8 +436,50 @@ test("blocks a lost session on resume without creating a replacement chat", asyn
     assert.equal(second.result, "blocked");
     assert.equal(second.reason, "session_lost");
     assert.equal(second.assertions.sessionContinued, false);
-    assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "search/create_chat_session"), false);
+    assert.equal(host.calls.slice(callsAfterStart).some(isSessionCreateCall), false);
     assert.equal(host.calls.slice(callsAfterStart).some((call) => call.route === "agent/call"), false);
+});
+
+test("blocks wrong or missing Agent identity in the created or stored session before any model call", async (t) => {
+    await t.test("creation response names search|create_chat_session", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.createSessionAgentOverride = "search|create_chat_session";
+        const report = await start(host, tempStateFile(subtest));
+        assert.equal(report.result, "blocked");
+        assert.equal(report.reason, "session_placement_mismatch");
+        assert.equal(report.assertions.sessionCreatedInProject, false);
+        assert.equal(host.agentCalls().length, 0);
+    });
+
+    await t.test("creation response omits Agent identity", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.omitAgentFromCreateResponse = true;
+        const report = await start(host, tempStateFile(subtest));
+        assert.equal(report.result, "blocked");
+        assert.equal(report.reason, "session_placement_mismatch");
+        assert.equal(report.assertions.sessionCreatedInProject, false);
+        assert.equal(host.agentCalls().length, 0);
+    });
+
+    await t.test("stored session belongs to a different Agent", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.storedSessionAgentOverride = "search|create_chat_session";
+        const report = await start(host, tempStateFile(subtest));
+        assert.equal(report.result, "blocked");
+        assert.equal(report.reason, "session_placement_mismatch");
+        assert.equal(report.assertions.sessionCreatedInProject, false);
+        assert.equal(host.agentCalls().length, 0);
+    });
+
+    await t.test("stored session omits Agent identity", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.storedSessionAgentOverride = "";
+        const report = await start(host, tempStateFile(subtest));
+        assert.equal(report.result, "blocked");
+        assert.equal(report.reason, "session_placement_mismatch");
+        assert.equal(report.assertions.sessionCreatedInProject, false);
+        assert.equal(host.agentCalls().length, 0);
+    });
 });
 
 test("blocks resume across host or plugin upgrade and activation requires matching versions", async (t) => {
@@ -527,6 +574,64 @@ test("enforces independent Memory controls: default disabled access blocks misma
         assert.equal(passed.assertions.readOnlyNonLearningProven, true);
         assert.equal(host.memoryReads, 2);
         assert.equal(host.memoryWrites.length, 0);
+    });
+
+    await t.test("memory_scope=none with read on and write off is only the isolated read-only Project check", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.setAgentConfig("chat_with_ai|chat_command", {
+            enable_memory: true,
+            memory_write: false,
+            memory_scope: "none",
+        });
+        const stateFile = tempStateFile(subtest);
+        const first = await start(host, stateFile, {
+            ...TARGET,
+            memory: { read: true, write: false },
+        });
+        assert.equal(first.result, "awaiting_resume");
+        assert.equal(first.resolved?.memory.read, true);
+        assert.equal(first.resolved?.memory.write, false);
+        assert.equal(first.resolved?.project.isolatedTestProject, true);
+        assert.equal(first.assertions.disabledAccessProven, false);
+        assert.equal(first.assertions.readOnlyNonLearningProven, true);
+        assert.equal(first.assertions.sessionCreatedInProject, true);
+        assert.equal(host.memoryReads, 1);
+        assert.equal(host.memoryWrites.length, 0);
+        const passed = await resume(host, stateFile);
+        assert.equal(passed.result, "passed");
+        assert.equal(passed.assertions.disabledAccessProven, false);
+        assert.equal(passed.assertions.readOnlyNonLearningProven, true);
+        assert.equal(host.memoryReads, 2);
+        assert.equal(host.memoryWrites.length, 0);
+
+        const unconfirmedHost = new FakeEnconvoHost();
+        unconfirmedHost.setAgentConfig("chat_with_ai|chat_command", {
+            enable_memory: true,
+            memory_write: false,
+            memory_scope: "none",
+        });
+        const unconfirmed = await start(unconfirmedHost, tempStateFile(subtest), {
+            ...TARGET,
+            isolatedTestProject: false,
+            memory: { read: true, write: false },
+        });
+        assert.equal(unconfirmed.result, "blocked");
+        assert.equal(unconfirmed.reason, "isolated_project_not_confirmed");
+        assert.equal(unconfirmedHost.sessionCalls().length, 0);
+        assert.equal(unconfirmedHost.agentCalls().length, 0);
+
+        const disabledHost = new FakeEnconvoHost();
+        disabledHost.setAgentConfig("chat_with_ai|chat_command", {
+            enable_memory: true,
+            memory_write: false,
+            memory_scope: "none",
+        });
+        const notDisabled = await start(disabledHost, tempStateFile(subtest));
+        assert.equal(notDisabled.result, "blocked");
+        assert.equal(notDisabled.reason, "memory_controls_mismatch");
+        assert.equal(notDisabled.assertions.disabledAccessProven, false);
+        assert.equal(disabledHost.sessionCalls().length, 0);
+        assert.equal(disabledHost.agentCalls().length, 0);
     });
 
     await t.test("host config differs from requested policy", async (subtest) => {

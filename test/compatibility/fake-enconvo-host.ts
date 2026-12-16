@@ -101,6 +101,8 @@ export class FakeEnconvoHost {
 
     createSessionProjectOverride: string | null | undefined = undefined;
     storedSessionProjectOverride: string | null | undefined = undefined;
+    createSessionAgentOverride: string | null | undefined = undefined;
+    storedSessionAgentOverride: string | null | undefined = undefined;
     agentAnswerOverride: ((token: string | null, params: any) => string) | null = null;
     agentCallOverride: ((params: any, session: FakeSession) => any) | null = null;
     stagedContextFiles: FakeStagedContextFile[] = [];
@@ -114,6 +116,7 @@ export class FakeEnconvoHost {
     agentErrorOverride: string | undefined = undefined;
     agentNewChatOverride: boolean | null = null;
     omitPlacementFromCreateResponse = false;
+    omitAgentFromCreateResponse = false;
 
     private clock: () => number;
 
@@ -166,7 +169,9 @@ export class FakeEnconvoHost {
     }
 
     sessionCalls(): RecordedHostCall[] {
-        return this.calls.filter((call) => call.route === "search/create_chat_session");
+        return this.calls.filter(
+            (call) => call.route === "search/create_chat_session" || call.route === "api/search/create_chat_session",
+        );
     }
 
     agentCalls(): RecordedHostCall[] {
@@ -257,7 +262,8 @@ export class FakeEnconvoHost {
                 };
             }
 
-            case "search/create_chat_session": {
+            case "search/create_chat_session":
+            case "api/search/create_chat_session": {
                 const sessionId = String(params.sessionId ?? params.id ?? "");
                 if (!sessionId) throw new Error("sessionId is required");
                 this.createdSessionIds.push(sessionId);
@@ -269,12 +275,25 @@ export class FakeEnconvoHost {
                     this.storedSessionProjectOverride !== undefined
                         ? this.storedSessionProjectOverride
                         : responsePlacement;
+                const apiScopedRoute = route === "api/search/create_chat_session";
+                const effectiveAgent =
+                    this.storedSessionAgentOverride !== undefined
+                        ? this.storedSessionAgentOverride
+                        : apiScopedRoute
+                          ? `${String(params.extensionName ?? "")}|${String(params.commandName ?? "")}`
+                          : "search|create_chat_session";
+                const [storedExtensionName = "", storedCommandName = ""] = (effectiveAgent ?? "").split("|");
+                const responseAgent =
+                    this.createSessionAgentOverride !== undefined
+                        ? this.createSessionAgentOverride
+                        : effectiveAgent;
+                const [responseExtensionName = "", responseCommandName = ""] = (responseAgent ?? "").split("|");
                 const now = this.clock();
                 const session: FakeSession = {
                     id: sessionId,
                     sessionId,
-                    extensionName: String(params.extensionName ?? ""),
-                    commandName: String(params.commandName ?? ""),
+                    extensionName: storedExtensionName,
+                    commandName: storedCommandName,
                     title: String(params.title ?? ""),
                     status: String(params.status ?? "idle"),
                     projectId: storedPlacement,
@@ -289,9 +308,11 @@ export class FakeEnconvoHost {
                 delete publicSession.history;
                 const response: Record<string, any> = {
                     ...structuredClone(publicSession),
+                    extensionName: responseExtensionName,
+                    commandName: responseCommandName,
                     projectId: responsePlacement,
                     commandKey: sessionId,
-                    runtimeCommandKey: `${session.extensionName}|${session.commandName}`,
+                    runtimeCommandKey: `${responseExtensionName}|${responseCommandName}`,
                     runStatus: session.status,
                     window: "",
                     parentSessionId: null,
@@ -304,10 +325,17 @@ export class FakeEnconvoHost {
                     fixedKey: "",
                 };
                 if (this.omitPlacementFromCreateResponse) delete response.projectId;
+                if (this.omitAgentFromCreateResponse) {
+                    delete response.extensionName;
+                    delete response.commandName;
+                    delete response.commandKey;
+                    delete response.runtimeCommandKey;
+                }
                 return response;
             }
 
-            case "search/get_chat_session": {
+            case "search/get_chat_session":
+            case "api/search/get_chat_session": {
                 const sessionId = String(params.sessionId ?? "");
                 const session = this.sessions.get(sessionId);
                 if (!session) return null;

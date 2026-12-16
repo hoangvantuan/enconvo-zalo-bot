@@ -777,7 +777,7 @@ export class ConversationService {
         if (hostSessionId) {
             let stored: unknown;
             try {
-                stored = await this.host.call("search/get_chat_session", { sessionId: hostSessionId });
+                stored = await this.host.call("api/search/get_chat_session", { sessionId: hostSessionId });
             } catch {
                 stored = null;
             }
@@ -800,7 +800,7 @@ export class ConversationService {
             }
             let createResponse: unknown;
             try {
-                createResponse = await this.host.call("search/create_chat_session", {
+                createResponse = await this.host.call("api/search/create_chat_session", {
                     sessionId,
                     extensionName: isolation.value.extensionName,
                     commandName: isolation.value.commandName,
@@ -823,7 +823,7 @@ export class ConversationService {
             }
             let stored: unknown;
             try {
-                stored = await this.host.call("search/get_chat_session", { sessionId });
+                stored = await this.host.call("api/search/get_chat_session", { sessionId });
             } catch {
                 stored = null;
             }
@@ -1341,7 +1341,7 @@ export class ConversationService {
             }
             let stored: unknown;
             try {
-                stored = await this.host.call("search/get_chat_session", { sessionId: bindingSessionId });
+                stored = await this.host.call("api/search/get_chat_session", { sessionId: bindingSessionId });
             } catch {
                 stored = null;
             }

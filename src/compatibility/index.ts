@@ -657,7 +657,7 @@ async function startCheck(
     // Create the session explicitly in the selected Project and selected Agent.
     let createResponse: unknown;
     try {
-        createResponse = await runtime.host.call("search/create_chat_session", {
+        createResponse = await runtime.host.call("api/search/create_chat_session", {
             sessionId,
             extensionName: resolved.agent.extensionName,
             commandName: resolved.agent.commandName,
@@ -670,7 +670,14 @@ async function startCheck(
     }
     const createdProjectId =
         isRecord(createResponse) && typeof createResponse.projectId === "string" ? createResponse.projectId : null;
-    if (!createResponse || createdProjectId !== resolved.project.id) {
+    const createdAgentKey = isRecord(createResponse)
+        ? `${String(createResponse.extensionName ?? "")}|${String(createResponse.commandName ?? "")}`
+        : "";
+    if (
+        !isRecord(createResponse) ||
+        createdProjectId !== resolved.project.id ||
+        createdAgentKey !== resolved.agent.key
+    ) {
         const report = blockedReport({
             checkId,
             hostVersion: runtime.hostVersion,
@@ -684,7 +691,8 @@ async function startCheck(
             evidence,
             blocker: {
                 code: "session_placement_mismatch",
-                detail: "The host did not confirm the synthetic session was placed in the selected Project.",
+                detail:
+                    "The host did not confirm the synthetic session was placed in the selected Project for the selected Agent.",
             },
         });
         await saveState(runtime.store, "blocked", report, target, resolved.workspace.id, null);
@@ -693,7 +701,7 @@ async function startCheck(
     // Verify the actual host-stored session, not just the creation echo.
     let storedSession: unknown;
     try {
-        storedSession = await runtime.host.call("search/get_chat_session", { sessionId });
+        storedSession = await runtime.host.call("api/search/get_chat_session", { sessionId });
     } catch {
         storedSession = null;
     }
@@ -904,7 +912,7 @@ async function resumePersisted(
 
     let sessionResponse: unknown;
     try {
-        sessionResponse = await runtime.host.call("search/get_chat_session", { sessionId });
+        sessionResponse = await runtime.host.call("api/search/get_chat_session", { sessionId });
     } catch {
         sessionResponse = null;
     }

@@ -432,6 +432,11 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     assert.equal(writeOn.ok, false);
     assert.equal(writeOn.ok === false && writeOn.blocker.code, "memory_policy_not_disabled");
     host.setAgentConfig(AGENT, { memory_write: false });
+    host.setAgentConfig(AGENT, { memory_scope: "none", enable_memory: true, memory_write: false });
+    const scopeNone = await service.setBinding(input);
+    assert.equal(scopeNone.ok, false);
+    assert.equal(scopeNone.ok === false && scopeNone.blocker.code, "memory_policy_not_disabled");
+    host.setAgentConfig(AGENT, { memory_scope: "all", enable_memory: false, memory_write: false });
 
     const created = await service.setBinding(input);
     assert.equal(created.ok, true);
@@ -444,7 +449,14 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     assert.equal(blockedTurn.blocker.code, "memory_policy_not_disabled");
     assert.equal(blockedTurn.agentCalled, false);
     assert.equal(host.answeredTurns.length, 0);
-    host.setAgentConfig(AGENT, { enable_memory: false });
+    host.setAgentConfig(AGENT, { memory_scope: "none", enable_memory: true, memory_write: false });
+    const blockedScopeNoneTurn = expectBlocked(
+        await service.handleMessage(normalizedMessage("scope none must not run", OWNER_A, "chat-1"), contextA),
+    );
+    assert.equal(blockedScopeNoneTurn.blocker.code, "memory_policy_not_disabled");
+    assert.equal(blockedScopeNoneTurn.agentCalled, false);
+    assert.equal(host.answeredTurns.length, 0);
+    host.setAgentConfig(AGENT, { memory_scope: "all", enable_memory: false, memory_write: false });
 
     // Creation placement mismatch is blocked before any agent call and stores no session.
     host.createSessionProjectOverride = "proj-beta";
@@ -462,6 +474,7 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     );
     const session = host.sessions.get(okTurn.hostSessionId)!;
     assert.equal(session.projectId, "proj-alpha");
+    assert.equal(host.sessionCalls().at(-1)?.route, "api/search/create_chat_session");
     assert.equal(host.memoryReads, 0);
 
     // A permission snapshot change blocks until the Binding is explicitly revalidated.
