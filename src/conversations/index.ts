@@ -14,6 +14,7 @@ export {
     type StoredInboundMessage,
     type StoredOutboxItem,
 } from "./sqlite-store.ts";
+export type { HostQuestion, HostQuestionOption } from "./clarification.ts";
 export {
     ConversationPipeline,
     type AuthorizationSnapshot,
@@ -45,4 +46,26 @@ export type {
     ConversationOutcome,
     DeliveryRecheckInput,
     DeliveryRecheckResult,
+    PendingFollowupInput,
+    PendingQuestionInput,
+    QuestionAnswerInput,
+    QuestionContinuationScope,
+    StoredPendingFollowup,
+    StoredPendingQuestion,
 } from "./types.ts";
+export {
+    buildQuestionPrompt,
+    approvalNotice,
+    ambiguousNotice,
+    classifyPendingReply,
+    closedQuestionNotice,
+    heldRequestNotice,
+    isDeclineReply,
+    isResumeReply,
+    isSkipReply,
+    overdueNotice,
+    resolveNewTimeReply,
+    resolveRequestedEventTime,
+    sanitizeBoundedText,
+    sanitizeQuestion,
+} from "./clarification.ts";

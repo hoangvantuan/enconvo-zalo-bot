@@ -2,6 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { HostClient } from "../compatibility/types.ts";
 import type { AuthorizedMessageContext, NormalizedInboundMessage } from "../pairing/types.ts";
+import {
+    parseNativeQuestion,
+    resolveRequestedEventTime,
+    sanitizeQuestion,
+    type HostQuestion,
+} from "./clarification.ts";
 import type {
     BindingPermissions,
     BindingSetInput,
@@ -12,6 +18,8 @@ import type {
     ConversationOutcome,
     DeliveryRecheckInput,
     DeliveryRecheckResult,
+    QuestionAnswerInput,
+    QuestionContinuationScope,
 } from "./types.ts";
 
 export interface ConversationServiceOptions {
@@ -19,6 +27,7 @@ export interface ConversationServiceOptions {
     store: BindingStore;
     now?: () => number;
     createId?: () => string;
+    timeZone?: string;
 }
 
 interface ResolvedIsolation {
@@ -82,6 +91,179 @@ function samePermissions(left: BindingPermissions, right: BindingPermissions): b
 
 function blocker(code: string, detail: string): ConversationBlocker {
     return { code, detail };
+}
+
+type OutcomeScope = {
+    botId: string;
+    chatId: string;
+    projectId: string;
+    agentKey: string;
+    hostSessionId: string;
+    bindingRevision: number;
+    bindingGeneration: number;
+};
+
+function scopeFields(scope: QuestionContinuationScope | OutcomeScope): OutcomeScope {
+    return {
+        botId: scope.botId,
+        chatId: scope.chatId,
+        projectId: scope.projectId,
+        agentKey: scope.agentKey,
+        hostSessionId: scope.hostSessionId,
+        bindingRevision: scope.bindingRevision,
+        bindingGeneration: scope.bindingGeneration,
+    };
+}
+
+function blockedFor(
+    scope: QuestionContinuationScope | OutcomeScope,
+    code: string,
+    detail: string,
+    agentCalled: boolean,
+): ConversationOutcome {
+    return {
+        status: "blocked",
+        ...scopeFields(scope),
+        blocker: blocker(code, detail),
+        agentCalled,
+    };
+}
+
+function isActiveStatus(status: unknown): boolean {
+    return typeof status === "string" && /^(running|queued|waiting|awaiting|in_progress|active)$/i.test(status.trim());
+}
+
+function hostErrorInfo(error: unknown): {
+    approval: boolean;
+    closedQuestion: boolean;
+    contextPressure: boolean;
+} {
+    const record = isRecord(error) ? error : {};
+    const status = typeof record.status === "number" ? record.status : null;
+    const text = [
+        typeof record.code === "string" ? record.code : "",
+        typeof record.errorCode === "string" ? record.errorCode : "",
+        typeof record.error === "string" ? record.error : "",
+        typeof record.message === "string" ? record.message : "",
+        error instanceof Error ? error.message : typeof error === "string" ? error : "",
+    ]
+        .join(" ")
+        .toLowerCase();
+    return {
+        approval: status === 403 || /approval|only the user answers|user answers it/.test(text),
+        closedQuestion: status === 404 || /no open question|question[^.]*closed|answered_elsewhere|no .*question/.test(text),
+        contextPressure: /context[_\s-]*(?:full|pressure|window|limit)/.test(text),
+    };
+}
+
+function isContextPressureResponse(response: Record<string, any>): boolean {
+    if (response.contextPressure === true) return true;
+    if (typeof response.contextPressure === "string" && /^(high|full|critical)$/i.test(response.contextPressure)) {
+        return true;
+    }
+    const status = typeof response.status === "string" ? response.status.toLowerCase() : "";
+    if (status === "context_full" || status === "context_pressure") return true;
+    const error = [response.error, response.errorCode, response.code].filter((entry) => typeof entry === "string").join(" ");
+    return /context[_\s-]*(?:full|pressure|window|limit)/i.test(error);
+}
+
+function isApprovalResponse(response: Record<string, any>): boolean {
+    const status = typeof response.status === "string" ? response.status.toLowerCase() : "";
+    if (status === "awaiting_approval" || status === "approval_required" || status === "waiting_approval") return true;
+    if (response.approval !== undefined && response.approval !== null && response.approval !== false) return true;
+    if (response.requiresApproval === true || response.hostApproval === true || response.hostOnly === true) return true;
+    if (isRecord(response.question)) {
+        const kind = typeof response.question.kind === "string" ? response.question.kind : "";
+        const mode = typeof response.question.mode === "string" ? response.question.mode : "";
+        if (kind === "approval" || mode === "approval") return true;
+        if (response.question.hostOnly === true || response.question.requiresHostApproval === true) return true;
+    }
+    return false;
+}
+
+function approvalQuestionId(response: Record<string, any>): string | null {
+    if (isRecord(response.question)) {
+        const raw =
+            typeof response.question.questionId === "string"
+                ? response.question.questionId
+                : typeof response.question.id === "string"
+                  ? response.question.id
+                  : "";
+        if (raw.trim()) return raw.trim().slice(0, 160);
+    }
+    if (typeof response.questionId === "string" && response.questionId.trim()) return response.questionId.trim().slice(0, 160);
+    if (typeof response.approvalId === "string" && response.approvalId.trim()) return response.approvalId.trim().slice(0, 160);
+    return null;
+}
+
+function interpretAgentResponse(response: unknown, scope: OutcomeScope): ConversationOutcome {
+    if (!isRecord(response)) {
+        return blockedFor(scope, "agent_call_failed", "The host did not return an Agent response.", true);
+    }
+    if (response.agent !== scope.agentKey) {
+        return blockedFor(scope, "agent_identity_mismatch", "The correlated answer came from a different Agent.", true);
+    }
+    if (isContextPressureResponse(response)) {
+        return {
+            status: "paused",
+            ...scopeFields(scope),
+            blocker: blocker("context_pressure", "The host reported context pressure."),
+        };
+    }
+    if (isApprovalResponse(response)) {
+        return {
+            status: "awaiting_approval",
+            ...scopeFields(scope),
+            questionId: approvalQuestionId(response),
+        };
+    }
+    if (response.question !== undefined && response.question !== null) {
+        const parsed: HostQuestion | null = parseNativeQuestion(response.question);
+        if (!parsed) {
+            return blockedFor(scope, "agent_turn_question", "The Agent asked a question without a usable identity.", true);
+        }
+        const safe = sanitizeQuestion(parsed);
+        if (safe.hostOnly || safe.kind === "approval") {
+            return {
+                status: "awaiting_approval",
+                ...scopeFields(scope),
+                questionId: safe.questionId,
+            };
+        }
+        return {
+            status: "question",
+            ...scopeFields(scope),
+            question: safe,
+        };
+    }
+    if (typeof response.error === "string" && response.error.trim()) {
+        const info = hostErrorInfo({ error: response.error, code: response.errorCode, status: response.status });
+        if (info.contextPressure) {
+            return {
+                status: "paused",
+                ...scopeFields(scope),
+                blocker: blocker("context_pressure", "The host reported context pressure."),
+            };
+        }
+        if (info.approval) {
+            return { status: "awaiting_approval", ...scopeFields(scope), questionId: approvalQuestionId(response) };
+        }
+        if (info.closedQuestion) {
+            return { status: "closed_question", ...scopeFields(scope) };
+        }
+        return blockedFor(scope, "agent_turn_failed", "The Agent turn returned an error.", true);
+    }
+    if (response.status !== "done") {
+        return blockedFor(scope, "agent_turn_incomplete", "The Agent turn did not finish with done status.", true);
+    }
+    if (typeof response.answer !== "string") {
+        return blockedFor(scope, "agent_turn_failed", "The Agent response did not contain an answer.", true);
+    }
+    return {
+        status: "completed",
+        ...scopeFields(scope),
+        answer: response.answer,
+    };
 }
 
 async function resolveIsolation(
@@ -228,6 +410,7 @@ export class ConversationService {
     private readonly store: BindingStore;
     private readonly now: () => number;
     private readonly createId: () => string;
+    private readonly timeZone?: string;
     private readonly locks = new Map<string, Promise<void>>();
 
     constructor(options: ConversationServiceOptions) {
@@ -235,6 +418,7 @@ export class ConversationService {
         this.store = options.store;
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
+        this.timeZone = options.timeZone;
     }
 
     private serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -578,38 +762,10 @@ export class ConversationService {
             );
         }
 
-        let callResponse: unknown;
-        try {
-            callResponse = await this.host.call("agent/call", {
-                sessionId: hostSessionId,
-                message: message.text ?? "",
-            });
-        } catch {
-            callResponse = null;
-        }
-        if (!isRecord(callResponse)) {
-            return blocked("agent_call_failed", "The host did not return an Agent response.", true);
-        }
-        if (callResponse.agent !== binding.agentKey) {
-            return blocked("agent_identity_mismatch", "The correlated answer came from a different Agent.", true);
-        }
-        if (typeof callResponse.error === "string" && callResponse.error.trim()) {
-            return blocked("agent_turn_failed", "The Agent turn returned an error.", true);
-        }
-        if (callResponse.status !== "done") {
-            return blocked("agent_turn_incomplete", "The Agent turn did not finish with done status.", true);
-        }
-        if (callResponse.question !== undefined && callResponse.question !== null) {
-            return blocked("agent_turn_question", "The Agent asked a question instead of completing the turn.", true);
-        }
-        if (typeof callResponse.answer !== "string") {
-            return blocked("agent_turn_failed", "The Agent response did not contain an answer.", true);
-        }
-
-        if (bindingsToSave) {
-            let saved = false;
+        const saveSessionIfNeeded = async (): Promise<boolean> => {
+            if (!bindingsToSave) return true;
             try {
-                saved = await this.serialize(lockKey, async () => {
+                const saved = await this.serialize(lockKey, async () => {
                     const currentBindings = await this.store.load(botId);
                     const current = currentBindings.find(
                         (entry) => entry.botId === botId && entry.chatId === chatId,
@@ -629,19 +785,65 @@ export class ConversationService {
                     await this.store.save(botId, next);
                     return true;
                 });
+                if (saved) bindingsToSave = null;
+                return saved;
             } catch {
-                return blocked("binding_store_unavailable", "The verified host session could not be recorded.", false);
+                return false;
             }
-            if (!saved) {
+        };
+        const overdue = resolveRequestedEventTime(
+            message.text ?? "",
+            message.date,
+            this.now(),
+            this.timeZone,
+        );
+        if (overdue?.overdue) {
+            if (!(await saveSessionIfNeeded())) {
                 return blocked(
                     "binding_changed",
-                    "The conversation Binding changed while the Agent turn was running.",
-                    true,
+                    "The conversation Binding changed while the turn was being prepared.",
+                    false,
                 );
             }
+            return {
+                status: "overdue",
+                botId,
+                chatId,
+                projectId: binding.projectId,
+                agentKey: binding.agentKey,
+                hostSessionId,
+                bindingRevision: binding.revision,
+                bindingGeneration: binding.generation,
+            };
         }
-        return {
-            status: "completed",
+
+        let callResponse: unknown;
+        try {
+            callResponse = await this.host.call("agent/call", {
+                sessionId: hostSessionId,
+                message: message.text ?? "",
+            });
+        } catch (error) {
+            const info = hostErrorInfo(error);
+            if (info.contextPressure) {
+                return {
+                    status: "paused",
+                    botId,
+                    chatId,
+                    projectId: binding.projectId,
+                    agentKey: binding.agentKey,
+                    hostSessionId,
+                    bindingRevision: binding.revision,
+                    bindingGeneration: binding.generation,
+                    blocker: { code: "context_pressure", detail: "The host reported context pressure." },
+                };
+            }
+            callResponse = null;
+        }
+        if (!isRecord(callResponse)) {
+            return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+        }
+        const interpreted = interpretAgentResponse(callResponse, {
             botId,
             chatId,
             projectId: binding.projectId,
@@ -649,8 +851,228 @@ export class ConversationService {
             hostSessionId,
             bindingRevision: binding.revision,
             bindingGeneration: binding.generation,
-            answer: callResponse.answer,
+        });
+        if (interpreted.status === "completed") {
+            if (bindingsToSave) {
+                if (!(await saveSessionIfNeeded())) {
+                    return blocked(
+                        "binding_changed",
+                        "The conversation Binding changed while the Agent turn was running.",
+                        true,
+                    );
+                }
+            }
+            return interpreted;
+        }
+        if (interpreted.status === "question" || interpreted.status === "awaiting_approval" || interpreted.status === "paused") {
+            if (bindingsToSave && !(await saveSessionIfNeeded())) {
+                return blocked(
+                    "binding_changed",
+                    "The conversation Binding changed while the Agent turn was running.",
+                    true,
+                );
+            }
+        }
+        return interpreted;
+    }
+
+    async answerQuestion(
+        scope: QuestionContinuationScope,
+        input: QuestionAnswerInput,
+    ): Promise<ConversationOutcome> {
+        const checked = await this.verifyContinuation(scope);
+        if (!checked.ok) return checked.outcome;
+        let response: unknown;
+        try {
+            response = await this.host.call("agent/call/answer", {
+                sessionId: scope.hostSessionId,
+                questionId: scope.questionId,
+                ...(input.values && input.values.length > 0 ? { values: input.values } : { text: input.text }),
+                wait: true,
+            });
+        } catch (error) {
+            const info = hostErrorInfo(error);
+            if (info.approval) {
+                return {
+                    status: "awaiting_approval",
+                    ...scopeFields(scope),
+                    questionId: scope.questionId,
+                };
+            }
+            if (info.closedQuestion) {
+                return { status: "closed_question", ...scopeFields(scope) };
+            }
+            if (info.contextPressure) {
+                return {
+                    status: "paused",
+                    ...scopeFields(scope),
+                    blocker: { code: "context_pressure", detail: "The host reported context pressure." },
+                };
+            }
+            return blockedFor(scope, "question_answer_failed", "The host did not accept the answer.", true);
+        }
+        return interpretAgentResponse(response, scopeFields(scope));
+    }
+
+    async skipQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
+        const checked = await this.verifyContinuation(scope);
+        if (!checked.ok) return checked.outcome;
+        try {
+            await this.host.call("agent/call/stop", { sessionId: scope.hostSessionId });
+        } catch {
+            return blockedFor(scope, "skip_stop_failed", "The host did not confirm stopping the pending question.", true);
+        }
+        let readResponse: unknown;
+        try {
+            readResponse = await this.host.call("agent/call/read", { sessionId: scope.hostSessionId, wait: false });
+        } catch {
+            return blockedFor(scope, "skip_unreconciled", "The pending question could not be reconciled after a skip.", true);
+        }
+        if (!isRecord(readResponse)) {
+            return blockedFor(scope, "skip_unreconciled", "The pending question could not be reconciled after a skip.", true);
+        }
+        const stillQuestion = parseNativeQuestion(readResponse.question);
+        if ((stillQuestion && stillQuestion.questionId === scope.questionId) || isActiveStatus(readResponse.status)) {
+            return blockedFor(scope, "skip_unreconciled", "The pending question is still active after a skip.", true);
+        }
+        const rechecked = await this.verifyContinuation(scope);
+        if (!rechecked.ok) return rechecked.outcome;
+        return {
+            status: "completed",
+            ...scopeFields(scope),
+            answer: "Skipped that question.",
         };
+    }
+
+    async resumeEarlierTask(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
+        const checked = await this.verifyContinuation(scope);
+        if (!checked.ok) return checked.outcome;
+        let response: unknown;
+        try {
+            response = await this.host.call("agent/call", {
+                sessionId: scope.hostSessionId,
+                message: "Resume the earlier task.",
+            });
+        } catch (error) {
+            const info = hostErrorInfo(error);
+            if (info.contextPressure) {
+                return {
+                    status: "paused",
+                    ...scopeFields(scope),
+                    blocker: { code: "context_pressure", detail: "The host reported context pressure." },
+                };
+            }
+            return blockedFor(scope, "resume_failed", "The host did not resume the earlier task.", true);
+        }
+        return interpretAgentResponse(response, scopeFields(scope));
+    }
+
+    async reconcileQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
+        const checked = await this.verifyContinuation(scope);
+        if (!checked.ok) return checked.outcome;
+        let response: unknown;
+        try {
+            response = await this.host.call("agent/call/read", { sessionId: scope.hostSessionId, wait: false });
+        } catch (error) {
+            const info = hostErrorInfo(error);
+            if (info.contextPressure) {
+                return {
+                    status: "paused",
+                    ...scopeFields(scope),
+                    blocker: { code: "context_pressure", detail: "The host reported context pressure." },
+                };
+            }
+            return blockedFor(scope, "reconcile_failed", "The host did not return the question state.", true);
+        }
+        if (!isRecord(response)) {
+            return blockedFor(scope, "reconcile_failed", "The host did not return the question state.", true);
+        }
+        if (isApprovalResponse(response)) {
+            return {
+                status: "awaiting_approval",
+                ...scopeFields(scope),
+                questionId: scope.questionId,
+            };
+        }
+        if (response.question === undefined || response.question === null) {
+            if (isActiveStatus(response.status)) {
+                return {
+                    status: "awaiting_approval",
+                    ...scopeFields(scope),
+                    questionId: scope.questionId,
+                };
+            }
+            if (response.status === "done" && typeof response.answer === "string") {
+                return {
+                    status: "completed",
+                    ...scopeFields(scope),
+                    answer: response.answer,
+                };
+            }
+            return { status: "closed_question", ...scopeFields(scope) };
+        }
+        return interpretAgentResponse(response, scopeFields(scope));
+    }
+
+    async resumeOverdueRequest(
+        scope: QuestionContinuationScope,
+        originalText: string,
+        newTimeText: string,
+    ): Promise<ConversationOutcome> {
+        const checked = await this.verifyContinuation(scope);
+        if (!checked.ok) return checked.outcome;
+        let response: unknown;
+        try {
+            response = await this.host.call("agent/call", {
+                sessionId: scope.hostSessionId,
+                message: `${originalText}\nUpdated requested time: ${newTimeText}`,
+            });
+        } catch (error) {
+            const info = hostErrorInfo(error);
+            if (info.contextPressure) {
+                return {
+                    status: "paused",
+                    ...scopeFields(scope),
+                    blocker: { code: "context_pressure", detail: "The host reported context pressure." },
+                };
+            }
+            return blockedFor(scope, "agent_call_failed", "The host did not return an Agent response.", true);
+        }
+        return interpretAgentResponse(response, scopeFields(scope));
+    }
+
+    private async verifyContinuation(
+        scope: QuestionContinuationScope,
+    ): Promise<{ ok: true } | { ok: false; outcome: ConversationOutcome }> {
+        let recheck: DeliveryRecheckResult;
+        try {
+            recheck = await this.recheckDelivery({
+                botId: scope.botId,
+                chatId: scope.chatId,
+                projectId: scope.projectId,
+                agentKey: scope.agentKey,
+                bindingRevision: scope.bindingRevision,
+                bindingGeneration: scope.bindingGeneration,
+                hostSessionId: scope.hostSessionId,
+                ownerUserId: scope.ownerUserId,
+                itemKind: "answer",
+            });
+        } catch {
+            recheck = {
+                ok: false,
+                blocker: { code: "question_scope_unverified", detail: "The pending question scope could not be verified." },
+            };
+        }
+        if (!recheck.ok) {
+            return { ok: false, outcome: blockedFor(scope, recheck.blocker.code, recheck.blocker.detail, false) };
+        }
+        if (scope.ownerChatId !== scope.chatId) {
+            return {
+                ok: false,
+                outcome: blockedFor(scope, "question_scope_mismatch", "The pending question belongs to another owner chat.", false),
+            };
+        }
+        return { ok: true };
     }
 
     async recheckDelivery(input: DeliveryRecheckInput): Promise<DeliveryRecheckResult> {

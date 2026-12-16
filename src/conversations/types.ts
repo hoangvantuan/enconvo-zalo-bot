@@ -56,6 +56,8 @@ export type BindingSetResult =
     | { ok: true; binding: ConversationBinding }
     | { ok: false; blocker: ConversationBlocker };
 
+import type { HostQuestion } from "./clarification.ts";
+
 export type ConversationOutcome =
     | {
           status: "completed";
@@ -69,9 +71,67 @@ export type ConversationOutcome =
           answer: string;
       }
     | {
+          status: "question";
+          botId: string;
+          chatId: string;
+          projectId: string;
+          agentKey: string;
+          hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
+          question: HostQuestion;
+      }
+    | {
+          status: "awaiting_approval";
+          botId: string;
+          chatId: string;
+          projectId: string;
+          agentKey: string;
+          hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
+          questionId: string | null;
+      }
+    | {
+          status: "overdue";
+          botId: string;
+          chatId: string;
+          projectId: string;
+          agentKey: string;
+          hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
+      }
+    | {
+          status: "closed_question";
+          botId: string;
+          chatId: string;
+          projectId: string;
+          agentKey: string;
+          hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
+      }
+    | {
+          status: "paused";
+          botId: string;
+          chatId: string;
+          projectId: string;
+          agentKey: string;
+          hostSessionId: string;
+          bindingRevision: number;
+          bindingGeneration: number;
+          blocker: ConversationBlocker;
+      }
+    | {
           status: "blocked";
           botId: string;
           chatId: string;
+          projectId?: string;
+          agentKey?: string;
+          hostSessionId?: string;
+          bindingRevision?: number;
+          bindingGeneration?: number;
           blocker: ConversationBlocker;
           /** True when the agent call was attempted before a response failed isolation checks. */
           agentCalled: boolean;
@@ -92,6 +152,100 @@ export interface DeliveryRecheckInput {
 export type DeliveryRecheckResult =
     | { ok: true }
     | { ok: false; blocker: ConversationBlocker };
+
+export interface QuestionContinuationScope {
+    botId: string;
+    chatId: string;
+    ownerUserId: string;
+    ownerChatId: string;
+    projectId: string;
+    agentKey: string;
+    bindingRevision: number;
+    bindingGeneration: number;
+    hostSessionId: string;
+    questionId: string;
+}
+
+export interface QuestionAnswerInput {
+    text: string;
+    values?: string[];
+}
+
+export interface PendingFollowupInput {
+    botId: string;
+    chatId: string;
+    ownerUserId: string;
+    ownerChatId: string;
+    fromId: string;
+    fromDisplayName: string;
+    isBot: boolean;
+    eventName: string;
+    eventDate: number;
+    text: string;
+    sourceMessageId: string;
+    now: number;
+}
+
+export interface PendingQuestionInput {
+    botId: string;
+    chatId: string;
+    ownerUserId: string;
+    ownerChatId: string;
+    projectId: string;
+    agentKey: string;
+    bindingRevision: number;
+    bindingGeneration: number;
+    hostSessionId: string;
+    questionId: string;
+    originSeq: number;
+    kind: "host" | "approval" | "overdue";
+    status: "awaiting_question" | "awaiting_approval" | "closed_prompt" | "paused";
+    title: string;
+    message: string;
+    mode: string;
+    options: Array<{ label: string; value: string; description?: string }>;
+    multiple: boolean;
+    now: number;
+}
+
+export interface StoredPendingQuestion {
+    id: number;
+    botId: string;
+    chatId: string;
+    ownerUserId: string;
+    ownerChatId: string;
+    projectId: string;
+    agentKey: string;
+    bindingRevision: number;
+    bindingGeneration: number;
+    hostSessionId: string;
+    questionId: string;
+    originSeq: number;
+    kind: "host" | "approval" | "overdue";
+    status: "awaiting_question" | "awaiting_approval" | "closed_prompt" | "paused";
+    title: string;
+    message: string;
+    mode: string;
+    options: Array<{ label: string; value: string; description?: string }>;
+    multiple: boolean;
+    createdAt: number;
+    updatedAt: number;
+}
+
+export interface StoredPendingFollowup {
+    id: number;
+    botId: string;
+    chatId: string;
+    ownerUserId: string;
+    ownerChatId: string;
+    fromId: string;
+    fromDisplayName: string;
+    isBot: boolean;
+    eventName: string;
+    eventDate: number;
+    text: string;
+    sourceMessageId: string;
+}
 
 export interface BindingStore {
     load(botId: string): Promise<ConversationBinding[]>;

@@ -2,6 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type {
+    PendingFollowupInput,
+    PendingQuestionInput,
+    StoredPendingFollowup,
+    StoredPendingQuestion,
+} from "./types.ts";
+
 export type InboxStatus =
     | "accepted"
     | "running"
@@ -14,6 +21,8 @@ export type InboxStatus =
     | "delivery_uncertain"
     | "delivery_failed"
     | "delivery_withheld"
+    | "awaiting_question"
+    | "awaiting_approval"
     | "held";
 
 export type OutboxStatus = "pending" | "sending" | "delivered" | "failed" | "uncertain" | "withheld";
@@ -199,6 +208,55 @@ CREATE TABLE IF NOT EXISTS bot_state (
     maintenance INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS pending_questions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    owner_chat_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    agent_key TEXT NOT NULL,
+    binding_revision INTEGER NOT NULL,
+    binding_generation INTEGER NOT NULL,
+    host_session_id TEXT NOT NULL,
+    question_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    multiple INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_questions_chat ON pending_questions(bot_id, chat_id, id);
+CREATE TABLE IF NOT EXISTS pending_followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    owner_chat_id TEXT NOT NULL,
+    from_id TEXT NOT NULL,
+    from_display_name TEXT NOT NULL,
+    is_bot INTEGER NOT NULL,
+    event_name TEXT NOT NULL,
+    event_date INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_followups_chat ON pending_followups(bot_id, chat_id, status, id);
+CREATE TABLE IF NOT EXISTS chat_state (
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    paused_reason TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bot_id, chat_id)
+);
 `;
 
 export class SqliteConversationStore {
@@ -333,6 +391,16 @@ export class SqliteConversationStore {
         this.saveQueuedReply(seq, routing, chunks, now, "answer");
     }
 
+    saveQuestionPrompt(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        status: "awaiting_question" | "awaiting_approval",
+        now: number,
+    ): void {
+        this.saveReplyWithStatus(seq, routing, chunks, now, "answer", status);
+    }
+
     saveCommandReply(
         seq: number,
         routing: ResultRouting,
@@ -349,12 +417,23 @@ export class SqliteConversationStore {
         now: number,
         itemKind: OutboxItemKind,
     ): void {
+        this.saveReplyWithStatus(seq, routing, chunks, now, itemKind, "result_ready");
+    }
+
+    private saveReplyWithStatus(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        now: number,
+        itemKind: OutboxItemKind,
+        targetStatus: "result_ready" | "awaiting_question" | "awaiting_approval",
+    ): void {
         this.transaction(() => {
             const result = this.db
                 .prepare(
-                    "UPDATE inbox SET status = 'result_ready', outcome_code = NULL, updated_at = ? WHERE seq = ? AND status = 'running' AND (command IS NOT NULL) = ?",
+                    "UPDATE inbox SET status = ?, outcome_code = NULL, updated_at = ? WHERE seq = ? AND status = 'running' AND (command IS NOT NULL) = ?",
                 )
-                .run(now, seq, itemKind === "command" ? 1 : 0);
+                .run(targetStatus, now, seq, itemKind === "command" ? 1 : 0);
             if (Number(result.changes) !== 1) throw new Error("inbox_not_running");
             const insert = this.db.prepare(
                 `INSERT INTO outbox (
@@ -385,6 +464,14 @@ export class SqliteConversationStore {
                 );
             }
         });
+    }
+
+    finishAwaitingOrigin(seq: number, now: number): void {
+        this.db
+            .prepare(
+                "UPDATE inbox SET status = 'delivered', outcome_code = NULL, text = NULL, updated_at = ? WHERE seq = ? AND status IN ('awaiting_question', 'awaiting_approval')",
+            )
+            .run(now, seq);
     }
 
     getOutboxForMessage(botId: string, messageId: string): StoredOutboxItem[] {
@@ -520,10 +607,10 @@ export class SqliteConversationStore {
             this.db
                 .prepare("UPDATE outbox SET text = '', updated_at = ? WHERE bot_id = ? AND message_id = ?")
                 .run(now, botId, messageId);
-            if (inbox.status === "held") {
+            if (inbox.status === "held" || inbox.status === "awaiting_question" || inbox.status === "awaiting_approval") {
                 this.db
-                    .prepare("UPDATE inbox SET updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = 'held'")
-                    .run(now, botId, messageId);
+                    .prepare("UPDATE inbox SET updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = ?")
+                    .run(now, botId, messageId, inbox.status);
             } else {
                 this.db
                     .prepare(
@@ -692,7 +779,7 @@ export class SqliteConversationStore {
             .prepare(
                 `SELECT COUNT(*) AS count FROM inbox
                  WHERE bot_id = ? AND chat_id = ? AND seq != ? AND command IS NULL
-                   AND status IN ('accepted', 'running', 'result_ready', 'delivering')`,
+                   AND status IN ('accepted', 'running', 'result_ready', 'delivering', 'awaiting_question', 'awaiting_approval')`,
             )
             .get(botId, chatId, excludeSeq) as { count: number | bigint };
         return Number(row.count) > 0;
@@ -704,7 +791,7 @@ export class SqliteConversationStore {
                 .prepare(
                     `SELECT seq, message_id FROM inbox
                      WHERE bot_id = ? AND chat_id = ? AND seq < ? AND command IS NULL
-                       AND status IN ('accepted', 'running', 'result_ready', 'delivering')`,
+                       AND status IN ('accepted', 'running', 'result_ready', 'delivering', 'awaiting_question', 'awaiting_approval')`,
                 )
                 .all(botId, chatId, beforeSeq) as Array<{ seq: number | bigint; message_id: string }>;
             if (rows.length === 0) return 0;
@@ -720,6 +807,244 @@ export class SqliteConversationStore {
             }
             return rows.length;
         });
+    }
+
+    getActivePendingQuestion(botId: string, chatId: string): StoredPendingQuestion | null {
+        if (!this.exists()) return null;
+        const row = this.db
+            .prepare(
+                `SELECT * FROM pending_questions
+                 WHERE bot_id = ? AND chat_id = ?
+                   AND status IN ('awaiting_question', 'awaiting_approval', 'closed_prompt', 'paused')
+                 ORDER BY id DESC LIMIT 1`,
+            )
+            .get(botId, chatId) as Record<string, any> | undefined;
+        return row ? mapPendingQuestion(row) : null;
+    }
+
+    createPendingQuestion(input: PendingQuestionInput): number {
+        return this.transaction(() => {
+            this.db
+                .prepare(
+                    `UPDATE pending_questions SET status = 'replaced', updated_at = ?
+                     WHERE bot_id = ? AND chat_id = ?
+                       AND status IN ('awaiting_question', 'awaiting_approval', 'closed_prompt', 'paused')`,
+                )
+                .run(input.now, input.botId, input.chatId);
+            const result = this.db
+                .prepare(
+                    `INSERT INTO pending_questions (
+                        bot_id, chat_id, owner_user_id, owner_chat_id, project_id, agent_key,
+                        binding_revision, binding_generation, host_session_id, question_id,
+                        origin_seq, kind, status, title, message, mode, options_json, multiple,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                )
+                .run(
+                    input.botId,
+                    input.chatId,
+                    input.ownerUserId,
+                    input.ownerChatId,
+                    input.projectId,
+                    input.agentKey,
+                    input.bindingRevision,
+                    input.bindingGeneration,
+                    input.hostSessionId,
+                    input.questionId,
+                    input.originSeq,
+                    input.kind,
+                    input.status,
+                    input.title,
+                    input.message,
+                    input.mode,
+                    JSON.stringify(input.options),
+                    input.multiple ? 1 : 0,
+                    input.now,
+                    input.now,
+                );
+            return Number(result.lastInsertRowid);
+        });
+    }
+
+    updatePendingQuestion(
+        id: number,
+        patch: {
+            status?: StoredPendingQuestion["status"];
+            questionId?: string;
+            originSeq?: number;
+            hostSessionId?: string;
+            kind?: StoredPendingQuestion["kind"];
+            title?: string;
+            message?: string;
+            mode?: string;
+            options?: Array<{ label: string; value: string; description?: string }>;
+            multiple?: boolean;
+            updatedAt: number;
+        },
+    ): boolean {
+        const current = this.db.prepare("SELECT * FROM pending_questions WHERE id = ?").get(id) as Record<string, any> | undefined;
+        if (!current) return false;
+        const result = this.db
+            .prepare(
+                `UPDATE pending_questions SET
+                    status = ?, question_id = ?, origin_seq = ?, host_session_id = ?, kind = ?,
+                    title = ?, message = ?, mode = ?, options_json = ?, multiple = ?, updated_at = ?
+                 WHERE id = ?`,
+            )
+            .run(
+                patch.status ?? String(current.status),
+                patch.questionId ?? String(current.question_id),
+                patch.originSeq ?? Number(current.origin_seq),
+                patch.hostSessionId ?? String(current.host_session_id),
+                patch.kind ?? String(current.kind),
+                patch.title ?? String(current.title),
+                patch.message ?? String(current.message),
+                patch.mode ?? String(current.mode),
+                patch.options ? JSON.stringify(patch.options) : String(current.options_json),
+                (patch.multiple ?? Number(current.multiple) === 1) ? 1 : 0,
+                patch.updatedAt,
+                id,
+            );
+        return Number(result.changes) === 1;
+    }
+
+    clearPendingQuestions(botId: string, chatId: string, now: number, status = "cancelled"): number {
+        if (!this.exists()) return 0;
+        const result = this.db
+            .prepare(
+                `UPDATE pending_questions SET status = ?, updated_at = ?
+                 WHERE bot_id = ? AND chat_id = ?
+                   AND status IN ('awaiting_question', 'awaiting_approval', 'closed_prompt', 'paused')`,
+            )
+            .run(status, now, botId, chatId);
+        return Number(result.changes);
+    }
+
+    queueFollowup(input: PendingFollowupInput): number {
+        const result = this.db
+            .prepare(
+                `INSERT INTO pending_followups (
+                    bot_id, chat_id, owner_user_id, owner_chat_id, from_id, from_display_name,
+                    is_bot, event_name, event_date, text, source_message_id, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+            )
+            .run(
+                input.botId,
+                input.chatId,
+                input.ownerUserId,
+                input.ownerChatId,
+                input.fromId,
+                input.fromDisplayName,
+                input.isBot ? 1 : 0,
+                input.eventName,
+                input.eventDate,
+                input.text,
+                input.sourceMessageId,
+                input.now,
+                input.now,
+            );
+        return Number(result.lastInsertRowid);
+    }
+
+    listQueuedFollowupChats(): Array<{ botId: string; chatId: string }> {
+        if (!this.exists()) return [];
+        const rows = this.db
+            .prepare(
+                "SELECT DISTINCT bot_id, chat_id FROM pending_followups WHERE status = 'queued' ORDER BY bot_id ASC, chat_id ASC",
+            )
+            .all() as Array<{ bot_id: string; chat_id: string }>;
+        return rows.map((row) => ({ botId: row.bot_id, chatId: row.chat_id }));
+    }
+
+    promoteFollowups(botId: string, chatId: string, now: number): number {
+        if (!this.exists()) return 0;
+        return this.transaction(() => {
+            const active = this.db
+                .prepare(
+                    `SELECT COUNT(*) AS count FROM pending_questions
+                     WHERE bot_id = ? AND chat_id = ?
+                       AND status IN ('awaiting_question', 'awaiting_approval', 'closed_prompt', 'paused')`,
+                )
+                .get(botId, chatId) as { count: number | bigint };
+            if (Number(active.count) > 0) return 0;
+            const paused = this.db
+                .prepare("SELECT paused_reason FROM chat_state WHERE bot_id = ? AND chat_id = ?")
+                .get(botId, chatId) as { paused_reason: string | null } | undefined;
+            if (paused?.paused_reason) return 0;
+            const rows = this.db
+                .prepare(
+                    `SELECT * FROM pending_followups
+                     WHERE bot_id = ? AND chat_id = ? AND status = 'queued'
+                     ORDER BY id ASC`,
+                )
+                .all(botId, chatId) as Array<Record<string, any>>;
+            let promoted = 0;
+            const insert = this.db.prepare(
+                `INSERT OR IGNORE INTO inbox (
+                    bot_id, message_id, chat_id, chat_type, from_id, from_display_name,
+                    is_bot, event_name, event_date, text, owner_user_id, owner_chat_id,
+                    status, outcome_code, command, created_at, updated_at
+                ) VALUES (?, ?, ?, 'PRIVATE', ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', NULL, NULL, ?, ?)`,
+            );
+            const mark = this.db.prepare(
+                "UPDATE pending_followups SET status = 'dispatched', text = '', updated_at = ? WHERE id = ? AND status = 'queued'",
+            );
+            for (const row of rows) {
+                const messageId = `followup:${String(row.source_message_id)}:${Number(row.id)}`;
+                const result = insert.run(
+                    String(row.bot_id),
+                    messageId,
+                    String(row.chat_id),
+                    String(row.from_id),
+                    String(row.from_display_name),
+                    Number(row.is_bot) === 1 ? 1 : 0,
+                    String(row.event_name),
+                    Number(row.event_date),
+                    String(row.text),
+                    String(row.owner_user_id),
+                    String(row.owner_chat_id),
+                    now,
+                    now,
+                );
+                mark.run(now, Number(row.id));
+                promoted += Number(result.changes);
+            }
+            return promoted;
+        });
+    }
+
+    cancelQueuedFollowups(botId: string, chatId: string, now: number): number {
+        if (!this.exists()) return 0;
+        const result = this.db
+            .prepare(
+                "UPDATE pending_followups SET status = 'cancelled', text = '', updated_at = ? WHERE bot_id = ? AND chat_id = ? AND status = 'queued'",
+            )
+            .run(now, botId, chatId);
+        return Number(result.changes);
+    }
+
+    setChatPaused(botId: string, chatId: string, reason: string, now: number): void {
+        this.db
+            .prepare(
+                `INSERT INTO chat_state (bot_id, chat_id, paused_reason, updated_at) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(bot_id, chat_id) DO UPDATE SET paused_reason = excluded.paused_reason, updated_at = excluded.updated_at`,
+            )
+            .run(botId, chatId, reason, now);
+    }
+
+    clearChatPaused(botId: string, chatId: string, now: number): void {
+        if (!this.exists()) return;
+        this.db
+            .prepare("UPDATE chat_state SET paused_reason = NULL, updated_at = ? WHERE bot_id = ? AND chat_id = ?")
+            .run(now, botId, chatId);
+    }
+
+    isChatPaused(botId: string, chatId: string): boolean {
+        if (!this.exists()) return false;
+        const row = this.db
+            .prepare("SELECT paused_reason FROM chat_state WHERE bot_id = ? AND chat_id = ?")
+            .get(botId, chatId) as { paused_reason: string | null } | undefined;
+        return Boolean(row?.paused_reason);
     }
 
     isMaintenance(botId: string): boolean {
@@ -856,28 +1181,34 @@ export class SqliteConversationStore {
 
     nextChatWork(botId: string, chatId: string, now: number): ChatWork {
         if (!this.exists()) return null;
-        const inboxRow = this.db
+        const rows = this.db
             .prepare(
                 `SELECT * FROM inbox
                  WHERE bot_id = ? AND chat_id = ?
-                   AND status NOT IN ('delivered', 'blocked', 'failed', 'held', 'delivery_uncertain', 'delivery_withheld')
-                   AND (command IS NULL OR status IN ('result_ready', 'delivering'))
-                 ORDER BY seq ASC LIMIT 1`,
+                   AND status IN ('accepted', 'result_ready', 'delivering', 'awaiting_question', 'awaiting_approval')
+                 ORDER BY seq ASC`,
             )
-            .get(botId, chatId) as Record<string, any> | undefined;
-        if (!inboxRow) return null;
-        const inbox = mapInbox(inboxRow);
-        if (inbox.status === "accepted") return { kind: "process", seq: inbox.seq };
-        if (inbox.status === "result_ready" || inbox.status === "delivering") {
+            .all(botId, chatId) as Array<Record<string, any>>;
+        const paused = this.isChatPaused(botId, chatId);
+        let waitAt: number | null = null;
+        for (const row of rows) {
+            const inbox = mapInbox(row);
+            if (inbox.status === "accepted") {
+                if (paused) continue;
+                return { kind: "process", seq: inbox.seq };
+            }
             const outbox = this.getOutboxForMessage(botId, inbox.messageId);
-            const next = outbox.find((item) => item.status !== "delivered");
-            if (!next) return null;
+            const next = outbox.find((item) => item.status !== "delivered" && item.status !== "withheld");
+            if (!next) continue;
             if (next.status === "pending") {
-                if (next.nextAttemptAt > now) return { kind: "wait", dueAt: next.nextAttemptAt };
+                if (next.nextAttemptAt > now) {
+                    waitAt = waitAt === null ? next.nextAttemptAt : Math.min(waitAt, next.nextAttemptAt);
+                    continue;
+                }
                 return { kind: "deliver", inboxSeq: inbox.seq, item: next };
             }
-            return null;
         }
+        if (waitAt !== null) return { kind: "wait", dueAt: waitAt };
         return null;
     }
 
@@ -907,6 +1238,8 @@ export class SqliteConversationStore {
             "running",
             "result_ready",
             "delivering",
+            "awaiting_question",
+            "awaiting_approval",
             "uncertain",
             "delivery_uncertain",
         ]);
@@ -930,6 +1263,8 @@ export class SqliteConversationStore {
             (counts.get("running") ?? 0) +
             (counts.get("result_ready") ?? 0) +
             (counts.get("delivering") ?? 0) +
+            (counts.get("awaiting_question") ?? 0) +
+            (counts.get("awaiting_approval") ?? 0) +
             uncertain;
         return {
             accepted,
@@ -953,6 +1288,47 @@ export class SqliteConversationStore {
             this.database = null;
         }
     }
+}
+
+function mapPendingQuestion(row: Record<string, any>): StoredPendingQuestion {
+    let options: Array<{ label: string; value: string; description?: string }> = [];
+    try {
+        const parsed = JSON.parse(String(row.options_json ?? "[]"));
+        if (Array.isArray(parsed)) {
+            options = parsed
+                .filter((entry) => entry && typeof entry === "object")
+                .map((entry) => ({
+                    label: String(entry.label ?? ""),
+                    value: String(entry.value ?? entry.label ?? ""),
+                    ...(typeof entry.description === "string" ? { description: entry.description } : {}),
+                }));
+        }
+    } catch {
+        options = [];
+    }
+    return {
+        id: Number(row.id),
+        botId: String(row.bot_id),
+        chatId: String(row.chat_id),
+        ownerUserId: String(row.owner_user_id),
+        ownerChatId: String(row.owner_chat_id),
+        projectId: String(row.project_id),
+        agentKey: String(row.agent_key),
+        bindingRevision: Number(row.binding_revision),
+        bindingGeneration: Number(row.binding_generation),
+        hostSessionId: String(row.host_session_id),
+        questionId: String(row.question_id),
+        originSeq: Number(row.origin_seq),
+        kind: (String(row.kind) === "approval" || String(row.kind) === "overdue" ? String(row.kind) : "host") as StoredPendingQuestion["kind"],
+        status: String(row.status) as StoredPendingQuestion["status"],
+        title: String(row.title ?? ""),
+        message: String(row.message ?? ""),
+        mode: String(row.mode ?? "select_or_input"),
+        options,
+        multiple: Number(row.multiple) === 1,
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at),
+    };
 }
 
 function mapInbox(row: Record<string, any>): StoredInboundMessage {

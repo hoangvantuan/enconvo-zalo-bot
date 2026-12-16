@@ -358,6 +358,8 @@ export async function startMultiHarness(options: {
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
     inboxPath?: string;
+    now?: () => number;
+    timeZone?: string;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -372,6 +374,8 @@ export async function startMultiHarness(options: {
         inboxPath: options.inboxPath,
         deliveryRetryBaseMs: options.deliveryRetryBaseMs,
         deliveryMaxAttempts: options.deliveryMaxAttempts,
+        now: options.now,
+        timeZone: options.timeZone,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
         logger: (entry) => logs.push(entry),
         onAuthorizedMessage: async (message, context) => {

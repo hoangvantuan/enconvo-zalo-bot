@@ -49,6 +49,7 @@ export interface ZaloBotPluginRuntimeOptions {
     inboxPath?: string;
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
+    timeZone?: string;
 }
 
 export interface ZaloBotPluginRuntime {
@@ -109,6 +110,7 @@ export async function createZaloBotPluginRuntime(
         inboxPath: options.inboxPath,
         deliveryRetryBaseMs: options.deliveryRetryBaseMs,
         deliveryMaxAttempts: options.deliveryMaxAttempts,
+        timeZone: options.timeZone,
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),

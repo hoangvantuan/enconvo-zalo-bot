@@ -7,7 +7,21 @@ import type {
     OwnerRecord,
     VerifiedBot,
 } from "../pairing/types.ts";
-import type { ConversationOutcome } from "./types.ts";
+import {
+    ambiguousNotice,
+    approvalNotice,
+    buildQuestionPrompt,
+    classifyPendingReply,
+    closedQuestionNotice,
+    heldRequestNotice,
+    isDeclineReply,
+    isResumeReply,
+    isSkipReply,
+    overdueNotice,
+    resolveNewTimeReply,
+    resolveTimeZone,
+} from "./clarification.ts";
+import type { ConversationOutcome, QuestionContinuationScope, StoredPendingQuestion } from "./types.ts";
 import type { ConversationService } from "./service.ts";
 import { classifyDeliveryFailure, extractReceiptId, splitUnicodeText } from "./delivery.ts";
 import type {
@@ -45,6 +59,7 @@ export interface ConversationPipelineOptions {
     retryBaseMs?: number;
     maxAttempts?: number;
     processingEnabled?: boolean;
+    timeZone?: string;
 }
 
 export interface DeliveryListResult {
@@ -112,6 +127,7 @@ export class ConversationPipeline {
     private readonly retryBaseMs: number;
     private readonly maxAttempts: number;
     private readonly processingEnabled: boolean;
+    private readonly timeZone: string;
     private readonly activeChats = new Map<string, Promise<void>>();
     private readonly activeCommands = new Map<string, Promise<void>>();
     private readonly controlLocks = new Map<string, Promise<void>>();
@@ -131,6 +147,7 @@ export class ConversationPipeline {
         this.retryBaseMs = Math.max(1, options.retryBaseMs ?? 100);
         this.maxAttempts = Math.max(1, options.maxAttempts ?? 3);
         this.processingEnabled = options.processingEnabled !== false;
+        this.timeZone = resolveTimeZone(options.timeZone);
         if (this.store.exists()) this.store.recover(this.now());
         if (this.processingEnabled) this.requestSchedule();
     }
@@ -372,6 +389,13 @@ export class ConversationPipeline {
             this.spawnCommand(key, pair.botId, pair.chatId);
         }
         const now = this.now();
+        for (const pair of this.store.listQueuedFollowupChats()) {
+            if (this.store.isMaintenance(pair.botId)) continue;
+            const promoted = this.store.promoteFollowups(pair.botId, pair.chatId, now);
+            if (promoted > 0) {
+                this.log("info", "followup_queued", { botId: pair.botId, promoted });
+            }
+        }
         let earliest: number | null = null;
         for (const chat of this.store.listActiveChats()) {
             if (this.store.isMaintenance(chat.botId)) continue;
@@ -506,14 +530,18 @@ export class ConversationPipeline {
     }
 
     private async processNewCommand(row: StoredInboundMessage): Promise<void> {
-        const held = this.store.holdOlderWork(row.botId, row.chatId, row.seq, this.now());
+        const now = this.now();
+        this.store.clearPendingQuestions(row.botId, row.chatId, now);
+        this.store.cancelQueuedFollowups(row.botId, row.chatId, now);
+        this.store.clearChatPaused(row.botId, row.chatId, now);
+        const held = this.store.holdOlderWork(row.botId, row.chatId, row.seq, now);
         const reset = await this.conversations.resetConversation(row.botId, row.chatId, row.messageId);
         if (!reset.ok) {
-            this.store.finishInbox(row.seq, "blocked", reset.blocker.code, this.now());
+            this.store.finishInbox(row.seq, "blocked", reset.blocker.code, now);
             this.log("warn", "conversation_reset_blocked", { botId: row.botId, code: reset.blocker.code });
             return;
         }
-        this.store.finishInbox(row.seq, "delivered", null, this.now());
+        this.store.finishInbox(row.seq, "delivered", null, now);
         this.log("info", "conversation_reset", { botId: row.botId, held });
     }
 
@@ -533,7 +561,7 @@ export class ConversationPipeline {
     private async processMessage(seq: number): Promise<void> {
         const row = this.store.claimAccepted(seq, this.now());
         if (!row) return;
-        if (this.store.isMaintenance(row.botId)) {
+        if (this.store.isMaintenance(row.botId) || this.store.isChatPaused(row.botId, row.chatId)) {
             this.store.releaseInboxClaim(seq, this.now());
             return;
         }
@@ -560,6 +588,35 @@ export class ConversationPipeline {
             this.log("warn", "conversation_blocked", { botId: row.botId, code: "owner_changed" });
             return;
         }
+        const pending = this.store.getActivePendingQuestion(row.botId, row.chatId);
+        if (pending) {
+            const scoped = await this.pendingScopeIsCurrent(row, pending);
+            if (!scoped) {
+                const now = this.now();
+                this.store.clearPendingQuestions(row.botId, row.chatId, now, "scope_mismatch");
+                this.store.finishAwaitingOrigin(pending.originSeq, now);
+                this.log("warn", "pending_question_scope_mismatch", { botId: row.botId });
+                await this.processFreshTurn(row, auth!);
+                return;
+            }
+            await this.processPendingReply(row, pending, auth!);
+            return;
+        }
+        await this.processFreshTurn(row, auth!);
+    }
+
+    private async pendingScopeIsCurrent(row: StoredInboundMessage, pending: StoredPendingQuestion): Promise<boolean> {
+        if (pending.botId !== row.botId || pending.chatId !== row.chatId) return false;
+        if (pending.ownerUserId !== row.ownerUserId || pending.ownerChatId !== row.ownerChatId) return false;
+        if (pending.ownerChatId !== pending.chatId) return false;
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (!binding) return false;
+        if (binding.projectId !== pending.projectId || binding.agentKey !== pending.agentKey) return false;
+        if (binding.revision !== pending.bindingRevision || binding.generation !== pending.bindingGeneration) return false;
+        return binding.hostSessionId === pending.hostSessionId;
+    }
+
+    private async processFreshTurn(row: StoredInboundMessage, auth: AuthorizationSnapshot): Promise<void> {
         const message: NormalizedInboundMessage = {
             eventName: row.eventName,
             messageId: row.messageId,
@@ -570,8 +627,8 @@ export class ConversationPipeline {
         };
         const context: AuthorizedMessageContext = {
             botId: row.botId,
-            bot: auth!.bot,
-            owner: auth!.owner,
+            bot: auth.bot,
+            owner: auth.owner,
         };
         let outcome: ConversationOutcome;
         try {
@@ -588,36 +645,62 @@ export class ConversationPipeline {
                 agentCalled: false,
             };
         }
-        const afterTurn = this.store.getInbox(seq);
-        if (!afterTurn || afterTurn.status !== "running") return;
-        if (outcome.status === "blocked") {
-            this.store.finishInbox(row.seq, "blocked", outcome.blocker.code, this.now());
-            this.emit(outcome);
-            this.log("warn", "conversation_blocked", { botId: row.botId, code: outcome.blocker.code });
-            return;
-        }
-        const chunks = splitUnicodeText(outcome.answer, 2000);
-        const now = this.now();
-        if (chunks.length === 0) {
-            this.store.finishInbox(row.seq, "delivered", null, now);
-            this.emit(outcome);
-            this.log("info", "conversation_completed", { botId: row.botId });
-            return;
-        }
-        const routing: ResultRouting = {
+        await this.applyOutcome(row, outcome, null);
+    }
+
+    private scopeFromPending(row: StoredInboundMessage, pending: StoredPendingQuestion): QuestionContinuationScope {
+        return {
+            botId: pending.botId,
+            chatId: pending.chatId,
+            ownerUserId: pending.ownerUserId,
+            ownerChatId: pending.ownerChatId,
+            projectId: pending.projectId,
+            agentKey: pending.agentKey,
+            bindingRevision: pending.bindingRevision,
+            bindingGeneration: pending.bindingGeneration,
+            hostSessionId: pending.hostSessionId,
+            questionId: pending.questionId,
+        };
+    }
+
+    private routingFromScope(
+        row: StoredInboundMessage,
+        scope: {
+            projectId: string;
+            agentKey: string;
+            bindingRevision: number;
+            bindingGeneration: number;
+            hostSessionId: string;
+        },
+    ): ResultRouting {
+        return {
             botId: row.botId,
             chatId: row.chatId,
             messageId: row.messageId,
             ownerUserId: row.ownerUserId,
             ownerChatId: row.ownerChatId,
-            projectId: outcome.projectId,
-            agentKey: outcome.agentKey,
-            bindingRevision: outcome.bindingRevision,
-            bindingGeneration: outcome.bindingGeneration,
-            hostSessionId: outcome.hostSessionId,
+            projectId: scope.projectId,
+            agentKey: scope.agentKey,
+            bindingRevision: scope.bindingRevision,
+            bindingGeneration: scope.bindingGeneration,
+            hostSessionId: scope.hostSessionId,
         };
+    }
+
+    private persistReply(
+        row: StoredInboundMessage,
+        routing: ResultRouting,
+        text: string,
+        now: number,
+    ): boolean {
+        const chunks = splitUnicodeText(text, 2000);
+        if (chunks.length === 0) {
+            this.store.finishInbox(row.seq, "delivered", null, now);
+            return true;
+        }
         try {
             this.store.saveResultAndMarkReady(row.seq, routing, chunks, now);
+            return true;
         } catch {
             this.store.finishInbox(row.seq, "failed", "result_persist_failed", this.now());
             this.emit({
@@ -628,10 +711,381 @@ export class ConversationPipeline {
                 agentCalled: true,
             });
             this.log("warn", "result_persist_failed", { botId: row.botId });
+            return false;
+        }
+    }
+
+    private persistPrompt(
+        row: StoredInboundMessage,
+        routing: ResultRouting,
+        text: string,
+        status: "awaiting_question" | "awaiting_approval",
+        now: number,
+    ): boolean {
+        const chunks = splitUnicodeText(text, 2000);
+        try {
+            this.store.saveQuestionPrompt(row.seq, routing, chunks, status, now);
+            return true;
+        } catch {
+            this.store.finishInbox(row.seq, "failed", "result_persist_failed", this.now());
+            this.emit({
+                status: "blocked",
+                botId: row.botId,
+                chatId: row.chatId,
+                blocker: { code: "result_persist_failed", detail: "The reply could not be persisted for delivery." },
+                agentCalled: true,
+            });
+            this.log("warn", "result_persist_failed", { botId: row.botId });
+            return false;
+        }
+    }
+
+    private saveNoticeReply(
+        row: StoredInboundMessage,
+        pending: StoredPendingQuestion,
+        text: string,
+    ): void {
+        const now = this.now();
+        const routing = this.routingFromScope(row, pending);
+        this.persistReply(row, routing, text, now);
+    }
+
+    private async safeContinuation(
+        work: () => Promise<ConversationOutcome>,
+        row: StoredInboundMessage,
+        pending: StoredPendingQuestion,
+    ): Promise<ConversationOutcome> {
+        try {
+            return await work();
+        } catch {
+            return {
+                status: "blocked",
+                botId: row.botId,
+                chatId: row.chatId,
+                projectId: pending.projectId,
+                agentKey: pending.agentKey,
+                hostSessionId: pending.hostSessionId,
+                bindingRevision: pending.bindingRevision,
+                bindingGeneration: pending.bindingGeneration,
+                blocker: { code: "isolation_check_failed", detail: "Isolation could not be verified; the turn was withheld." },
+                agentCalled: false,
+            };
+        }
+    }
+
+    private answerInputFor(pending: StoredPendingQuestion, text: string) {
+        const normalized = text.trim().toLowerCase();
+        const match = pending.options.find(
+            (option) => option.value.trim().toLowerCase() === normalized || option.label.trim().toLowerCase() === normalized,
+        );
+        return match ? { text, values: [match.value] } : { text };
+    }
+
+    private queueFollowup(row: StoredInboundMessage, text: string): number {
+        return this.store.queueFollowup({
+            botId: row.botId,
+            chatId: row.chatId,
+            ownerUserId: row.ownerUserId,
+            ownerChatId: row.ownerChatId,
+            fromId: row.fromId,
+            fromDisplayName: row.fromDisplayName,
+            isBot: row.isBot,
+            eventName: row.eventName,
+            eventDate: row.eventDate,
+            text,
+            sourceMessageId: row.messageId,
+            now: this.now(),
+        });
+    }
+
+    private async processPendingReply(
+        row: StoredInboundMessage,
+        pending: StoredPendingQuestion,
+        auth: AuthorizationSnapshot,
+    ): Promise<void> {
+        const text = row.text ?? "";
+        if (pending.status === "paused") {
+            this.store.setChatPaused(row.botId, row.chatId, "continuation_paused", this.now());
+            this.store.finishInbox(row.seq, "blocked", "continuation_paused", this.now());
             return;
         }
-        this.emit(outcome);
-        this.log("info", "conversation_completed", { botId: row.botId });
+        const scope = this.scopeFromPending(row, pending);
+        if (pending.status === "closed_prompt") {
+            if (isResumeReply(text)) {
+                const outcome = await this.safeContinuation(
+                    () => this.conversations.resumeEarlierTask(scope),
+                    row,
+                    pending,
+                );
+                await this.applyOutcome(row, outcome, pending);
+                return;
+            }
+            if (isDeclineReply(text)) {
+                const now = this.now();
+                this.store.clearPendingQuestions(row.botId, row.chatId, now, "declined");
+                this.store.finishAwaitingOrigin(pending.originSeq, now);
+                if (this.persistReply(row, this.routingFromScope(row, pending), "Okay. The earlier task will not be resumed.", now)) {
+                    this.log("info", "closed_question_declined", { botId: row.botId });
+                }
+                return;
+            }
+            this.saveNoticeReply(row, pending, closedQuestionNotice());
+            this.log("info", "closed_question_reasked", { botId: row.botId });
+            return;
+        }
+        if (pending.status === "awaiting_approval") {
+            const outcome = await this.safeContinuation(
+                () => this.conversations.reconcileQuestion(scope),
+                row,
+                pending,
+            );
+            if (outcome.status === "awaiting_approval") {
+                const now = this.now();
+                this.store.updatePendingQuestion(pending.id, { status: "awaiting_approval", updatedAt: now });
+                if (this.persistReply(row, this.routingFromScope(row, pending), approvalNotice(), now)) {
+                    this.emit(outcome);
+                    this.log("info", "host_approval_waiting", { botId: row.botId });
+                }
+                return;
+            }
+            await this.applyOutcome(row, outcome, pending);
+            return;
+        }
+        if (pending.kind === "overdue") {
+            if (isSkipReply(text)) {
+                const now = this.now();
+                this.store.clearPendingQuestions(row.botId, row.chatId, now, "skipped");
+                this.store.finishAwaitingOrigin(pending.originSeq, now);
+                if (this.persistReply(row, this.routingFromScope(row, pending), "Skipped that question.", now)) {
+                    this.log("info", "overdue_request_skipped", { botId: row.botId });
+                }
+                return;
+            }
+            const resolved = resolveNewTimeReply(text, this.now(), this.timeZone);
+            if (!resolved || resolved.overdue) {
+                this.saveNoticeReply(row, pending, overdueNotice());
+                this.log("info", "overdue_request_reasked", { botId: row.botId });
+                return;
+            }
+            const origin = this.store.getInbox(pending.originSeq);
+            const originalText = origin?.text ?? "";
+            if (!originalText) {
+                const blocked: ConversationOutcome = {
+                    status: "blocked",
+                    botId: row.botId,
+                    chatId: row.chatId,
+                    projectId: pending.projectId,
+                    agentKey: pending.agentKey,
+                    hostSessionId: pending.hostSessionId,
+                    bindingRevision: pending.bindingRevision,
+                    bindingGeneration: pending.bindingGeneration,
+                    blocker: { code: "overdue_context_missing", detail: "The earlier request is no longer available." },
+                    agentCalled: false,
+                };
+                await this.applyOutcome(row, blocked, pending);
+                return;
+            }
+            const outcome = await this.safeContinuation(
+                () => this.conversations.resumeOverdueRequest(scope, originalText, text),
+                row,
+                pending,
+            );
+            await this.applyOutcome(row, outcome, pending);
+            return;
+        }
+        const classified = classifyPendingReply(text, {
+            title: pending.title,
+            message: pending.message,
+            mode: pending.mode,
+            options: pending.options,
+        });
+        if (classified.kind === "skip") {
+            const outcome = await this.safeContinuation(
+                () => this.conversations.skipQuestion(scope),
+                row,
+                pending,
+            );
+            await this.applyOutcome(row, outcome, pending);
+            return;
+        }
+        if (classified.kind === "new_request") {
+            this.queueFollowup(row, text);
+            this.saveNoticeReply(row, pending, heldRequestNotice());
+            this.log("info", "request_held_for_question", { botId: row.botId });
+            return;
+        }
+        if (classified.kind === "ambiguous") {
+            this.saveNoticeReply(row, pending, ambiguousNotice());
+            this.log("info", "clarification_ambiguous", { botId: row.botId });
+            return;
+        }
+        if (classified.kind === "mixed") {
+            this.queueFollowup(row, classified.followUp);
+            if (!classified.answer) {
+                this.saveNoticeReply(row, pending, ambiguousNotice());
+                this.log("info", "clarification_ambiguous", { botId: row.botId });
+                return;
+            }
+            const outcome = await this.safeContinuation(
+                () => this.conversations.answerQuestion(scope, this.answerInputFor(pending, classified.answer)),
+                row,
+                pending,
+            );
+            await this.applyOutcome(row, outcome, pending);
+            this.log("info", "mixed_reply_processed", { botId: row.botId });
+            return;
+        }
+        const outcome = await this.safeContinuation(
+            () => this.conversations.answerQuestion(scope, this.answerInputFor(pending, classified.answer)),
+            row,
+            pending,
+        );
+        await this.applyOutcome(row, outcome, pending);
+    }
+
+    private async applyOutcome(
+        row: StoredInboundMessage,
+        outcome: ConversationOutcome,
+        pending: StoredPendingQuestion | null,
+    ): Promise<void> {
+        const afterTurn = this.store.getInbox(row.seq);
+        if (!afterTurn || afterTurn.status !== "running") return;
+        const now = this.now();
+        if (outcome.status === "blocked") {
+            if (pending) {
+                this.store.setChatPaused(row.botId, row.chatId, outcome.blocker.code, now);
+                this.store.updatePendingQuestion(pending.id, { status: "paused", updatedAt: now });
+            }
+            this.store.finishInbox(row.seq, "blocked", outcome.blocker.code, now);
+            this.emit(outcome);
+            this.log("warn", "conversation_blocked", { botId: row.botId, code: outcome.blocker.code });
+            return;
+        }
+        if (outcome.status === "paused") {
+            this.store.setChatPaused(row.botId, row.chatId, outcome.blocker.code, now);
+            if (pending) {
+                this.store.updatePendingQuestion(pending.id, { status: "paused", originSeq: row.seq, updatedAt: now });
+                if (pending.originSeq !== row.seq) this.store.finishAwaitingOrigin(pending.originSeq, now);
+            }
+            const routing = this.routingFromScope(row, outcome);
+            const notice =
+                "This conversation is paused because safe continuation could not be verified. Please review it in Enconvo or start a new conversation with /new.";
+            if (this.persistReply(row, routing, notice, now)) {
+                this.emit(outcome);
+                this.log("warn", "conversation_paused", { botId: row.botId, code: outcome.blocker.code });
+            }
+            return;
+        }
+        if (outcome.status === "completed") {
+            if (pending) {
+                const resolvedOrigin = pending.originSeq;
+                this.store.clearPendingQuestions(row.botId, row.chatId, now, "resolved");
+                if (resolvedOrigin !== row.seq) this.store.finishAwaitingOrigin(resolvedOrigin, now);
+            }
+            const routing = this.routingFromScope(row, outcome);
+            if (!this.persistReply(row, routing, outcome.answer, now)) return;
+            this.emit(outcome);
+            this.log("info", "conversation_completed", { botId: row.botId });
+            return;
+        }
+        if (outcome.status === "question") {
+            if (pending && pending.originSeq !== row.seq) this.store.finishAwaitingOrigin(pending.originSeq, now);
+            const prompt = buildQuestionPrompt(outcome.question);
+            const routing = this.routingFromScope(row, outcome);
+            if (!this.persistPrompt(row, routing, prompt, "awaiting_question", now)) return;
+            this.store.createPendingQuestion({
+                botId: row.botId,
+                chatId: row.chatId,
+                ownerUserId: row.ownerUserId,
+                ownerChatId: row.ownerChatId,
+                projectId: outcome.projectId,
+                agentKey: outcome.agentKey,
+                bindingRevision: outcome.bindingRevision,
+                bindingGeneration: outcome.bindingGeneration,
+                hostSessionId: outcome.hostSessionId,
+                questionId: outcome.question.questionId,
+                originSeq: row.seq,
+                kind: "host",
+                status: "awaiting_question",
+                title: outcome.question.title,
+                message: outcome.question.message,
+                mode: outcome.question.mode,
+                options: outcome.question.options,
+                multiple: outcome.question.multiple,
+                now,
+            });
+            this.emit(outcome);
+            this.log("info", "clarification_asked", { botId: row.botId });
+            return;
+        }
+        if (outcome.status === "overdue") {
+            const routing = this.routingFromScope(row, outcome);
+            if (!this.persistPrompt(row, routing, overdueNotice(), "awaiting_question", now)) return;
+            this.store.createPendingQuestion({
+                botId: row.botId,
+                chatId: row.chatId,
+                ownerUserId: row.ownerUserId,
+                ownerChatId: row.ownerChatId,
+                projectId: outcome.projectId,
+                agentKey: outcome.agentKey,
+                bindingRevision: outcome.bindingRevision,
+                bindingGeneration: outcome.bindingGeneration,
+                hostSessionId: outcome.hostSessionId,
+                questionId: `overdue:${row.messageId}`,
+                originSeq: row.seq,
+                kind: "overdue",
+                status: "awaiting_question",
+                title: "",
+                message: "",
+                mode: "text",
+                options: [],
+                multiple: false,
+                now,
+            });
+            this.emit(outcome);
+            this.log("info", "request_overdue", { botId: row.botId });
+            return;
+        }
+        if (outcome.status === "awaiting_approval") {
+            if (pending && pending.originSeq !== row.seq) this.store.finishAwaitingOrigin(pending.originSeq, now);
+            const routing = this.routingFromScope(row, outcome);
+            if (!this.persistPrompt(row, routing, approvalNotice(), "awaiting_approval", now)) return;
+            this.store.createPendingQuestion({
+                botId: row.botId,
+                chatId: row.chatId,
+                ownerUserId: row.ownerUserId,
+                ownerChatId: row.ownerChatId,
+                projectId: outcome.projectId,
+                agentKey: outcome.agentKey,
+                bindingRevision: outcome.bindingRevision,
+                bindingGeneration: outcome.bindingGeneration,
+                hostSessionId: outcome.hostSessionId,
+                questionId: outcome.questionId ?? `approval:${row.messageId}`,
+                originSeq: row.seq,
+                kind: "approval",
+                status: "awaiting_approval",
+                title: "",
+                message: "",
+                mode: "approval",
+                options: [],
+                multiple: false,
+                now,
+            });
+            this.emit(outcome);
+            this.log("info", "host_approval_required", { botId: row.botId });
+            return;
+        }
+        if (outcome.status === "closed_question") {
+            if (pending && pending.originSeq !== row.seq) this.store.finishAwaitingOrigin(pending.originSeq, now);
+            if (pending) {
+                this.store.updatePendingQuestion(pending.id, { status: "closed_prompt", originSeq: row.seq, updatedAt: now });
+            }
+            const routing = this.routingFromScope(row, outcome);
+            if (this.persistReply(row, routing, closedQuestionNotice(), now)) {
+                this.emit(outcome);
+                this.log("info", "question_closed", { botId: row.botId });
+            }
+        }
     }
 
     private matchesInboundAuthorization(

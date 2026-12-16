@@ -53,6 +53,7 @@ export interface ZaloBotMultiRuntimeOptions {
     inboxPath?: string;
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
+    timeZone?: string;
 }
 
 type DiscoveredBots = {
@@ -96,6 +97,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   host: options.host,
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
+                  timeZone: options.timeZone,
               })
             : null;
         if (this.conversations) {
@@ -114,6 +116,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                 retryBaseMs: options.deliveryRetryBaseMs,
                 maxAttempts: options.deliveryMaxAttempts,
                 processingEnabled: options.inboxProcessing !== "paused",
+                timeZone: options.timeZone,
             });
         } else {
             this.pipeline = null;
