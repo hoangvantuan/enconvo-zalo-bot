@@ -17,8 +17,11 @@ const TOKEN_A = "secret-bot-token-multi-a-7f3a";
 const TOKEN_B = "secret-bot-token-multi-b-9d1c";
 const TOKEN_LEGACY = "secret-bot-token-legacy-3c2e";
 const TOKEN_NEW = "secret-bot-token-new-4e8d";
+const TOKEN_A_NEXT = "secret-bot-token-multi-a-next-2b7c";
+const TOKEN_C = "secret-bot-token-multi-c-6f1a";
 const BOT_A = "bot-multi-a";
 const BOT_B = "bot-multi-b";
+const BOT_C = "bot-multi-c";
 const OWNER_A = "owner-multi-a";
 const OWNER_B = "owner-multi-b";
 const SHARED_CHAT = "dup-chat-9001";
@@ -376,6 +379,126 @@ test("legacy single-bot storage keeps working and adding a bot never overwrites 
     } finally {
         if (second) await second.stop().catch(() => {});
         await harness.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test("failed token update preserves the old token, leaves other bots untouched and survives restart", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_A_NEXT, botId: BOT_A, accountName: "bot.MultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.MultiB" });
+    fake.addBot({ token: TOKEN_C, botId: BOT_C, accountName: "bot.MultiC" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-token-update-"));
+    const first = await startMultiHarness({ fake, enconvo, dataDir });
+    let second: Awaited<ReturnType<typeof startMultiHarness>> | null = null;
+    let third: Awaited<ReturnType<typeof startMultiHarness>> | null = null;
+    try {
+        assert.equal((await first.call({ action: "token", botId: BOT_A, token: TOKEN_A })).status, 200);
+        assert.equal((await first.call({ action: "token", botId: BOT_B, token: TOKEN_B })).status, 200);
+        const commandPreferences = () => enconvo.preferences["zalo_bot|zalo_bot"]!;
+        const prefKeyA = botTokenKey(BOT_A);
+        const prefKeyB = botTokenKey(BOT_B);
+        const prefKeyC = botTokenKey(BOT_C);
+        const preferenceB = commandPreferences()[prefKeyB];
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_A })).status, 200);
+        assert.equal((await first.call({ action: "polling/start", botId: BOT_B })).status, 200);
+        await waitFor(
+            () => fake.callsFor("getUpdates", TOKEN_A).length >= 1 && fake.callsFor("getUpdates", TOKEN_B).length >= 1,
+            "both bots polling before update",
+        );
+        const updatesABeforeFailure = fake.callsFor("getUpdates", TOKEN_A).length;
+        const updatesBBeforeFailure = fake.callsFor("getUpdates", TOKEN_B).length;
+
+        enconvo.afterUpdatePreference = (params) => {
+            if (params.keys.includes(prefKeyA) && params.value === TOKEN_A_NEXT) {
+                enconvo.decryptFaults.push("wrong");
+                enconvo.afterUpdatePreference = null;
+            }
+        };
+        const failedUpdate = await first.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(failedUpdate.status, 500);
+        assert.equal(failedUpdate.body.error, "protected_token_storage_verification_failed");
+        assert.equal(JSON.stringify(failedUpdate.body).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(first.logs).includes(TOKEN_A), false);
+        assert.equal(JSON.stringify(first.logs).includes(TOKEN_A_NEXT), false);
+        assert.equal(JSON.stringify(enconvo.preferences).includes(TOKEN_A), false);
+        assert.equal(JSON.stringify(enconvo.preferences).includes(TOKEN_A_NEXT), false);
+        const rawA = commandPreferences()[prefKeyA];
+        assert.equal(typeof rawA, "string");
+        assert.equal(await enconvo.EncryptUtils.decrypt(String(rawA)), TOKEN_A);
+        assert.equal(commandPreferences()[prefKeyB], preferenceB);
+        const statusA = await first.call({ action: "status", botId: BOT_A });
+        assert.equal(statusA.status, 200);
+        assert.equal(statusA.body.tokenConfigured, true);
+        assert.equal(statusA.body.polling.running, true);
+        const statusB = await first.call({ action: "status", botId: BOT_B });
+        assert.equal(statusB.status, 200);
+        assert.equal(statusB.body.tokenConfigured, true);
+        assert.equal(statusB.body.polling.running, true);
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_A).length > updatesABeforeFailure, "bot A keeps polling with old token");
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_B).length > updatesBBeforeFailure, "bot B keeps polling");
+        assert.equal(fake.callsFor("getUpdates", TOKEN_A_NEXT).length, 0);
+
+        enconvo.afterUpdatePreference = (params) => {
+            if (params.keys.includes(prefKeyC) && params.value === TOKEN_C) {
+                enconvo.decryptFaults.push("throw");
+                enconvo.afterUpdatePreference = null;
+            }
+        };
+        const failedAdd = await first.call({ action: "token", botId: BOT_C, token: TOKEN_C });
+        assert.equal(failedAdd.status, 500);
+        assert.equal(failedAdd.body.error, "protected_token_storage_verification_failed");
+        assert.equal(commandPreferences()[prefKeyC], undefined);
+        assert.equal((await first.call({ action: "status", botId: BOT_C })).status, 404);
+        assert.equal((await first.call({ action: "status", botId: BOT_B })).body.tokenConfigured, true);
+        enconvo.afterUpdatePreference = null;
+
+        await first.stop();
+        second = await startMultiHarness({ fake, enconvo, dataDir });
+        const restartedStatusA = await second.call({ action: "status", botId: BOT_A });
+        assert.equal(restartedStatusA.status, 200);
+        assert.equal(restartedStatusA.body.tokenConfigured, true);
+        const updatesABeforeRestore = fake.callsFor("getUpdates", TOKEN_A).length;
+        const startup = await second.startup();
+        assert.equal(startup.status, 200);
+        const restoredA = startup.body.bots.find((entry: any) => entry.botId === BOT_A);
+        assert.equal(restoredA.body.restored, true);
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_A).length > updatesABeforeRestore, "old token restored after restart");
+        assert.equal(fake.callsFor("getUpdates", TOKEN_A_NEXT).length, 0);
+        const restartedStatusB = await second.call({ action: "status", botId: BOT_B });
+        assert.equal(restartedStatusB.status, 200);
+        assert.equal(restartedStatusB.body.tokenConfigured, true);
+
+        const updated = await second.call({ action: "token", botId: BOT_A, token: TOKEN_A_NEXT });
+        assert.equal(updated.status, 200);
+        assert.equal(updated.body.tokenConfigured, true);
+        assert.equal(
+            await enconvo.EncryptUtils.decrypt(String(commandPreferences()[prefKeyA])),
+            TOKEN_A_NEXT,
+        );
+        assert.equal(commandPreferences()[prefKeyB], preferenceB);
+        assert.equal((await second.call({ action: "polling/start", botId: BOT_A })).status, 200);
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_A_NEXT).length >= 1, "new token used for polling");
+        await second.stop();
+        second = null;
+
+        third = await startMultiHarness({ fake, enconvo, dataDir });
+        const finalStatusA = await third.call({ action: "status", botId: BOT_A });
+        assert.equal(finalStatusA.status, 200);
+        assert.equal(finalStatusA.body.tokenConfigured, true);
+        assert.equal(
+            await enconvo.EncryptUtils.decrypt(String(commandPreferences()[prefKeyA])),
+            TOKEN_A_NEXT,
+        );
+        assert.equal((await third.call({ action: "status", botId: BOT_B })).body.tokenConfigured, true);
+    } finally {
+        if (third) await third.stop().catch(() => {});
+        if (second) await second.stop().catch(() => {});
+        await first.stop().catch(() => {});
         await fake.close();
         fs.rmSync(dataDir, { recursive: true, force: true });
     }

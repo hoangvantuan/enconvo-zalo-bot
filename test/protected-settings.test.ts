@@ -6,6 +6,8 @@ import { botTokenKey, createEnconvoProtectedSettings } from "../src/pairing/inde
 const COMMAND_KEY = "zalo_bot|zalo_bot";
 const LEGACY_TOKEN = "secret-legacy-token-protected-1a2b";
 const SCOPED_TOKEN = "secret-scoped-token-protected-3c4d";
+const NEXT_TOKEN = "secret-updated-token-protected-5e6f";
+const WRONG_TOKEN = "wrong-decrypted-token";
 const BOT_ID = "bot-protected-readback";
 
 /**
@@ -17,11 +19,22 @@ class InstalledSdkSemanticsNative {
     preferences: Record<string, Record<string, unknown>> = {};
     hideDynamicKeys = false;
     decryptMode: "ok" | "empty" | "same" | "throw" = "ok";
+    decryptFaults: Array<"throw" | "empty" | "same" | "wrong"> = [];
+    throwOnLoadCommandConfig = false;
+    updatePreferenceCalls = 0;
+    removePreferenceCalls = 0;
+    failUpdatePreferenceOn: number[] = [];
+    afterUpdatePreference: ((params: { value: unknown }) => void) | null = null;
     readonly declaredKeys = new Set(["bot_token"]);
 
     readonly EncryptUtils = {
         encrypt: async (text: string): Promise<string> => `enc:${Buffer.from(text, "utf8").toString("base64")}`,
         decrypt: async (text: string): Promise<string> => {
+            const fault = this.decryptFaults.shift();
+            if (fault === "throw") throw new Error("transient_decrypt_failure");
+            if (fault === "empty") return "";
+            if (fault === "same") return text;
+            if (fault === "wrong") return WRONG_TOKEN;
             if (this.decryptMode === "throw") throw new Error("keychain_locked");
             if (this.decryptMode === "empty") return "";
             if (this.decryptMode === "same") return text;
@@ -32,6 +45,7 @@ class InstalledSdkSemanticsNative {
 
     readonly CommandManageUtils = {
         loadCommandConfig: async (params: { commandKey: string; decrypt?: boolean }): Promise<Record<string, unknown>> => {
+            if (this.throwOnLoadCommandConfig) throw new Error("config_unavailable");
             const stored = this.preferences[params.commandKey] ?? {};
             const config: Record<string, unknown> = {};
             for (const [key, value] of Object.entries(stored)) {
@@ -57,15 +71,21 @@ class InstalledSdkSemanticsNative {
             value: unknown;
             encrypt?: boolean;
         }): Promise<Record<string, unknown>> => {
+            this.updatePreferenceCalls += 1;
+            if (this.failUpdatePreferenceOn.includes(this.updatePreferenceCalls)) {
+                throw new Error("update_preference_failed");
+            }
             const config = (this.preferences[params.preferenceKey] ??= {});
             let value = params.value;
             if (params.encrypt && typeof value === "string" && value.length > 0) {
                 value = await this.EncryptUtils.encrypt(value);
             }
             config[params.keys[params.keys.length - 1]!] = value;
+            this.afterUpdatePreference?.(params);
             return { ...config };
         },
         removePreferenceKeys: async (params: { preferenceKey: string; keys: string[] }): Promise<Record<string, unknown>> => {
+            this.removePreferenceCalls += 1;
             const config = this.preferences[params.preferenceKey];
             if (!config) return {};
             delete config[params.keys[params.keys.length - 1]!];
@@ -131,4 +151,110 @@ test("scoped getToken rejects plaintext dynamic storage and failed decryption wi
     assert.equal(await settings.getToken(), null);
     native.decryptMode = "throw";
     assert.equal(await settings.getToken(), null);
+});
+
+test("scoped token update replaces a valid token only after verified encrypted read-back", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    await settings.setToken(NEXT_TOKEN);
+    assert.equal(await settings.getToken(), NEXT_TOKEN);
+    const stored = native.preferences[COMMAND_KEY]![key];
+    assert.equal(typeof stored, "string");
+    assert.notEqual(stored, NEXT_TOKEN);
+    assert.equal(JSON.stringify(native.preferences).includes(NEXT_TOKEN), false);
+    assert.equal(JSON.stringify(native.preferences).includes(SCOPED_TOKEN), false);
+});
+
+test("scoped token update keeps the previous token when read-back transiently fails or returns a wrong value", async () => {
+    for (const fault of ["throw", "wrong"] as const) {
+        const native = new InstalledSdkSemanticsNative();
+        const key = botTokenKey(BOT_ID);
+        const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+        await settings.setToken(SCOPED_TOKEN);
+        native.afterUpdatePreference = (params) => {
+            if (params.value === NEXT_TOKEN) {
+                native.decryptFaults.push(fault);
+                native.afterUpdatePreference = null;
+            }
+        };
+        await assert.rejects(
+            () => settings.setToken(NEXT_TOKEN),
+            (error: unknown) =>
+                error instanceof Error && error.message === "protected_token_storage_verification_failed",
+        );
+        assert.equal(await settings.getToken(), SCOPED_TOKEN, `old token must survive ${fault}`);
+        assert.equal(native.removePreferenceCalls, 0, `old token slot must not be deleted after ${fault}`);
+        assert.equal(typeof native.preferences[COMMAND_KEY]![key], "string");
+        assert.equal(JSON.stringify(native.preferences).includes(NEXT_TOKEN), false);
+        assert.equal(JSON.stringify(native.preferences).includes(SCOPED_TOKEN), false);
+    }
+});
+
+test("scoped token update refuses to overwrite when the previous state cannot be determined", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    const rawBefore = native.preferences[COMMAND_KEY]![key];
+    const updatesBefore = native.updatePreferenceCalls;
+    native.decryptFaults.push("throw");
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_state_unreadable/);
+    assert.equal(native.updatePreferenceCalls, updatesBefore);
+    assert.equal(native.preferences[COMMAND_KEY]![key], rawBefore);
+    native.throwOnLoadCommandConfig = true;
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_state_unreadable/);
+    assert.equal(native.updatePreferenceCalls, updatesBefore);
+    assert.equal(native.preferences[COMMAND_KEY]![key], rawBefore);
+});
+
+test("scoped token update fails closed with a clear error when the old token cannot be verified after restoration", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    native.afterUpdatePreference = (params) => {
+        if (params.value === NEXT_TOKEN) {
+            native.decryptFaults.push("wrong", "wrong");
+            native.afterUpdatePreference = null;
+        }
+    };
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_restore_verification_failed/);
+    assert.equal(native.preferences[COMMAND_KEY]?.[key], undefined);
+    assert.equal(await settings.getToken(), null);
+});
+
+test("scoped token update fails closed with a clear error when restoration cannot be written", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const key = botTokenKey(BOT_ID);
+    const settings = createEnconvoProtectedSettings(native, { tokenKey: key });
+    await settings.setToken(SCOPED_TOKEN);
+    native.failUpdatePreferenceOn.push(native.updatePreferenceCalls + 2);
+    native.afterUpdatePreference = (params) => {
+        if (params.value === NEXT_TOKEN) {
+            native.decryptFaults.push("throw");
+            native.afterUpdatePreference = null;
+        }
+    };
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_restore_failed/);
+    assert.equal(native.preferences[COMMAND_KEY]?.[key], undefined);
+    assert.equal(await settings.getToken(), null);
+});
+
+test("legacy token update keeps the previous token on read-back failure and replaces it when verified", async () => {
+    const native = new InstalledSdkSemanticsNative();
+    const settings = createEnconvoProtectedSettings(native);
+    await settings.setToken(LEGACY_TOKEN);
+    native.afterUpdatePreference = (params) => {
+        if (params.value === NEXT_TOKEN) {
+            native.decryptFaults.push("wrong");
+            native.afterUpdatePreference = null;
+        }
+    };
+    await assert.rejects(() => settings.setToken(NEXT_TOKEN), /protected_token_storage_verification_failed/);
+    assert.equal(await settings.getToken(), LEGACY_TOKEN);
+    assert.equal(JSON.stringify(native.preferences).includes(NEXT_TOKEN), false);
+    await settings.setToken(NEXT_TOKEN);
+    assert.equal(await settings.getToken(), NEXT_TOKEN);
 });

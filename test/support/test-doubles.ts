@@ -147,10 +147,17 @@ export class FakeEnconvoNative {
     kv: Record<string, string> = {};
     alertCalls: Array<{ title: string; message: string; confirm_button_text?: string; cancel_button_text?: string }> = [];
     alertAction: "confirm" | "cancel" = "cancel";
+    decryptFaults: Array<"throw" | "empty" | "same" | "wrong"> = [];
+    afterUpdatePreference: ((params: { preferenceKey: string; keys: string[]; value: unknown }) => void) | null = null;
 
     readonly EncryptUtils = {
         encrypt: async (text: string): Promise<string> => `enc:${Buffer.from(text, "utf8").toString("base64")}`,
         decrypt: async (text: string): Promise<string> => {
+            const fault = this.decryptFaults.shift();
+            if (fault === "throw") throw new Error("transient_decrypt_failure");
+            if (fault === "empty") return "";
+            if (fault === "same") return text;
+            if (fault === "wrong") return "wrong-decrypted-token";
             if (!text.startsWith("enc:")) return text;
             return Buffer.from(text.slice(4), "base64").toString("utf8");
         },
@@ -196,6 +203,7 @@ export class FakeEnconvoNative {
                 value = await this.EncryptUtils.encrypt(value);
             }
             config[params.keys[params.keys.length - 1]!] = value;
+            this.afterUpdatePreference?.(params);
             return { ...config };
         },
         removePreferenceKeys: async (params: { preferenceKey: string; keys: string[] }): Promise<Record<string, unknown>> => {

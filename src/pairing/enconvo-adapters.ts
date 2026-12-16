@@ -119,23 +119,110 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         return this.decryptScopedToken(raw);
     }
 
-    async setToken(token: string): Promise<void> {
-        await this.native.PreferenceManageUtils.updatePreference({
-            preferenceKey: this.commandKey,
-            keys: [this.tokenKey],
-            value: token,
-            encrypt: true,
+    private async readRawStoredToken(): Promise<{ present: boolean; raw: unknown }> {
+        const config = await this.native.CommandManageUtils.loadCommandConfig({
+            commandKey: this.commandKey,
+            decrypt: false,
         });
-        if (this.isScopedToken()) {
-            const readBack = await this.getToken().catch(() => null);
-            if (readBack !== token) {
-                await this.native.PreferenceManageUtils.removePreferenceKeys({
-                    preferenceKey: this.commandKey,
-                    keys: [this.tokenKey],
-                }).catch(() => {});
-                throw new Error("protected_token_storage_verification_failed");
-            }
+        if (!config || typeof config !== "object" || Array.isArray(config)) {
+            throw new Error("protected_token_state_unreadable");
         }
+        if (!Object.prototype.hasOwnProperty.call(config, this.tokenKey) || config[this.tokenKey] === undefined) {
+            return { present: false, raw: undefined };
+        }
+        return { present: true, raw: config[this.tokenKey] };
+    }
+
+    private async readExistingToken(): Promise<string | null> {
+        let stored: { present: boolean; raw: unknown };
+        try {
+            stored = await this.readRawStoredToken();
+        } catch {
+            throw new Error("protected_token_state_unreadable");
+        }
+        if (!stored.present) return null;
+        if (this.isScopedToken()) {
+            if (typeof stored.raw !== "string" || stored.raw.length === 0) {
+                throw new Error("protected_token_state_unreadable");
+            }
+            const token = await this.decryptScopedToken(stored.raw);
+            if (!token) throw new Error("protected_token_state_unreadable");
+            return token;
+        }
+        let token: string | null;
+        try {
+            token = await this.getToken();
+        } catch {
+            token = null;
+        }
+        if (!token) throw new Error("protected_token_state_unreadable");
+        return token;
+    }
+
+    private async clearUnverifiedToken(errorCode: string): Promise<never> {
+        try {
+            await this.native.PreferenceManageUtils.removePreferenceKeys({
+                preferenceKey: this.commandKey,
+                keys: [this.tokenKey],
+            });
+        } catch {
+            throw new Error(`${errorCode}_cleanup_failed`);
+        }
+        throw new Error(errorCode);
+    }
+
+    private async restorePreviousToken(previousToken: string): Promise<void> {
+        try {
+            await this.native.PreferenceManageUtils.updatePreference({
+                preferenceKey: this.commandKey,
+                keys: [this.tokenKey],
+                value: previousToken,
+                encrypt: true,
+            });
+        } catch {
+            return this.clearUnverifiedToken("protected_token_restore_failed");
+        }
+        let restored: string | null;
+        try {
+            restored = await this.getToken();
+        } catch {
+            restored = null;
+        }
+        if (restored !== previousToken) {
+            return this.clearUnverifiedToken("protected_token_restore_verification_failed");
+        }
+    }
+
+    async setToken(token: string): Promise<void> {
+        const previousToken = await this.readExistingToken();
+        let writeFailed = false;
+        try {
+            await this.native.PreferenceManageUtils.updatePreference({
+                preferenceKey: this.commandKey,
+                keys: [this.tokenKey],
+                value: token,
+                encrypt: true,
+            });
+        } catch {
+            writeFailed = true;
+        }
+        let readBack: string | null;
+        try {
+            readBack = await this.getToken();
+        } catch {
+            readBack = null;
+        }
+        if (!writeFailed && readBack === token) return;
+        if (previousToken === null) {
+            return this.clearUnverifiedToken(
+                writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed",
+            );
+        }
+        if (readBack === previousToken) {
+            throw new Error(writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed");
+        }
+        await this.restorePreviousToken(previousToken);
+        throw new Error(writeFailed ? "protected_token_storage_write_failed" : "protected_token_storage_verification_failed");
     }
 
     async deleteToken(): Promise<void> {

@@ -227,11 +227,30 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 log("warn", "token_bot_mismatch");
                 return json(409, { error: "bot_id_mismatch" });
             }
+            const wasPolling = polling.isRunning;
             await polling.stop();
             polling.conflict = null;
             polling.lastError = null;
             return serialize(async () => {
-                await settings.setToken(token);
+                try {
+                    await settings.setToken(token);
+                } catch (error) {
+                    const reason =
+                        error instanceof Error && error.message.startsWith("protected_token_")
+                            ? error.message
+                            : "token_storage_failed";
+                    log("warn", "token_storage_failed", { reason });
+                    if (wasPolling) {
+                        const previousToken = await settings.getToken().catch(() => null);
+                        if (previousToken) {
+                            const restored = await polling.start(previousToken);
+                            if (!restored.ok) {
+                                log("warn", "token_update_polling_restore_failed", { reason: restored.reason });
+                            }
+                        }
+                    }
+                    return json(500, { error: reason });
+                }
                 const changedBot = state.bot !== null && state.bot.id !== verified.id;
                 await persistDraft((draft) => {
                     draft.bot = verified;
