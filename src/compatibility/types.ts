@@ -8,7 +8,7 @@ export interface MemoryPolicy {
 /**
  * Plugin-owned safe default: Memory read and write are separate controls and
  * both start off. A check may explicitly request the read-only mode, but write
- * stays disabled for v1.
+ * stays disabled for v1 and read-only requires Project-scoped memory_scope=none.
  */
 export const DEFAULT_MEMORY_POLICY: Readonly<MemoryPolicy> = Object.freeze({
     read: false,
@@ -75,6 +75,7 @@ export interface ResolvedCompatibilityTarget {
     memory: {
         read: boolean;
         write: boolean;
+        scope: string | null;
         defaults: MemoryPolicy;
         controls: {
             readKey: "enable_memory";

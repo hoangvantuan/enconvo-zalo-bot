@@ -174,7 +174,7 @@ test("two bots sharing one Agent bind the same chat id to isolated Projects, ses
         assert.equal(bindingA.body.binding.revision, 1);
         assert.equal(bindingA.body.binding.generation, 1);
         assert.equal(bindingA.body.binding.hostSessionId, null);
-        assert.deepEqual(bindingA.body.binding.permissions.memory, { read: false, write: false });
+        assert.deepEqual(bindingA.body.binding.permissions.memory, { read: false, write: false, scope: "all" });
 
         const bindingB = await harness.call({
             action: "binding/set",
@@ -434,8 +434,11 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     host.setAgentConfig(AGENT, { memory_write: false });
     host.setAgentConfig(AGENT, { memory_scope: "none", enable_memory: true, memory_write: false });
     const scopeNone = await service.setBinding(input);
-    assert.equal(scopeNone.ok, false);
-    assert.equal(scopeNone.ok === false && scopeNone.blocker.code, "memory_policy_not_disabled");
+    assert.equal(scopeNone.ok, true);
+    assert.deepEqual(
+        scopeNone.ok && scopeNone.binding.permissions.memory,
+        { read: true, write: false, scope: "none" },
+    );
     host.setAgentConfig(AGENT, { memory_scope: "all", enable_memory: false, memory_write: false });
 
     const created = await service.setBinding(input);
@@ -453,7 +456,7 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     const blockedScopeNoneTurn = expectBlocked(
         await service.handleMessage(normalizedMessage("scope none must not run", OWNER_A, "chat-1"), contextA),
     );
-    assert.equal(blockedScopeNoneTurn.blocker.code, "memory_policy_not_disabled");
+    assert.equal(blockedScopeNoneTurn.blocker.code, "permissions_changed");
     assert.equal(blockedScopeNoneTurn.agentCalled, false);
     assert.equal(host.answeredTurns.length, 0);
     host.setAgentConfig(AGENT, { memory_scope: "all", enable_memory: false, memory_write: false });
@@ -539,6 +542,186 @@ test("blocks bindings and turns whenever isolation or Memory-disabled evidence i
     assert.equal(missingProjectTurn.blocker.code, "project_unresolved");
     assert.equal(missingProjectTurn.agentCalled, false);
     host.projects.push(alpha);
+});
+
+test("private bindings accept native Project read-only Memory and block shared or unclear scope", async () => {
+    const host = hostWithTwoProjects();
+    const native = new FakeEnconvoNative();
+    const store = createEnconvoKvBindingStore(native);
+    const service = new ConversationService({ host, store, now: () => 1797335000000 });
+    const contextA = ownerContext(BOT_A, OWNER_A, "chat-1");
+    host.setAgentConfig(AGENT, { enable_memory: true, memory_write: false, memory_scope: "none" });
+
+    const firstBinding = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-1",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(firstBinding.ok, true);
+    assert.deepEqual(
+        firstBinding.ok && firstBinding.binding.permissions.memory,
+        { read: true, write: false, scope: "none" },
+    );
+    const storedFirst = await service.getBinding(BOT_A, "chat-1");
+    assert.deepEqual(storedFirst?.permissions.memory, { read: true, write: false, scope: "none" });
+    const secondBinding = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-2",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(secondBinding.ok, true);
+
+    const out1 = expectCompleted(
+        await service.handleMessage(normalizedMessage("project read one", OWNER_A, "chat-1"), contextA),
+    );
+    const out2 = expectCompleted(
+        await service.handleMessage(normalizedMessage("project read two", OWNER_A, "chat-2"), contextA),
+    );
+    assert.notEqual(out1.hostSessionId, out2.hostSessionId);
+    assert.equal(out1.projectId, "proj-alpha");
+    assert.equal(out2.projectId, "proj-alpha");
+    assert.equal(out1.answer.includes("ALPHA-FACT"), true);
+    assert.equal(out2.answer.includes("ALPHA-FACT"), true);
+    assert.equal(host.sessions.get(out1.hostSessionId)!.history[0]!.content, "project read one");
+    assert.equal(host.sessions.get(out2.hostSessionId)!.history[0]!.content, "project read two");
+    assert.equal(host.memoryReads, 2);
+    assert.equal(host.memoryWrites.length, 0);
+
+    const answeredBefore = host.answeredTurns.length;
+    host.setAgentConfig(AGENT, { memory_scope: "all" });
+    const sharedTurn = expectBlocked(
+        await service.handleMessage(normalizedMessage("shared scope", OWNER_A, "chat-1"), contextA),
+    );
+    assert.equal(sharedTurn.blocker.code, "memory_policy_not_disabled");
+    assert.equal(sharedTurn.agentCalled, false);
+    assert.equal(host.answeredTurns.length, answeredBefore);
+
+    const sharedBinding = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-3",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(sharedBinding.ok, false);
+    assert.equal(sharedBinding.ok === false && sharedBinding.blocker.code, "memory_policy_not_disabled");
+
+    for (const scope of [undefined, ""] as const) {
+        host.setAgentConfig(AGENT, { memory_scope: scope });
+        const unclear = await service.setBinding({
+            botId: BOT_A,
+            chatId: "chat-3",
+            projectId: "proj-alpha",
+            agentKey: AGENT,
+            chatType: "PRIVATE",
+        });
+        assert.equal(unclear.ok, false);
+        assert.equal(unclear.ok === false && unclear.blocker.code, "memory_controls_mismatch");
+    }
+
+    host.setAgentConfig(AGENT, { memory_scope: "team" });
+    const unknownScope = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-3",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(unknownScope.ok, false);
+    assert.equal(unknownScope.ok === false && unknownScope.blocker.code, "memory_policy_not_disabled");
+
+    host.setAgentConfig(AGENT, { memory_scope: "none", memory_write: true });
+    const writeEnabled = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-3",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(writeEnabled.ok, false);
+    assert.equal(writeEnabled.ok === false && writeEnabled.blocker.code, "memory_policy_not_disabled");
+
+    host.setAgentConfig(AGENT, { memory_scope: "none", memory_write: false });
+    const current = await service.getBinding(BOT_A, "chat-1");
+    assert.ok(current);
+    const recheckInput = {
+        botId: BOT_A,
+        chatId: "chat-1",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        bindingRevision: current.revision,
+        bindingGeneration: current.generation,
+        hostSessionId: out1.hostSessionId,
+        ownerUserId: OWNER_A,
+    };
+    host.setAgentConfig(AGENT, { memory_scope: "all" });
+    const recheckShared = await service.recheckDelivery(recheckInput);
+    assert.equal(recheckShared.ok, false);
+    assert.equal(recheckShared.ok === false && recheckShared.blocker.code, "memory_policy_not_disabled");
+
+    host.setAgentConfig(AGENT, { memory_scope: "none", enable_memory: false, memory_write: false });
+    const recheckDisabled = await service.recheckDelivery(recheckInput);
+    assert.equal(recheckDisabled.ok, false);
+    assert.equal(recheckDisabled.ok === false && recheckDisabled.blocker.code, "permissions_changed");
+    const changedTurn = expectBlocked(
+        await service.handleMessage(normalizedMessage("changed to disabled", OWNER_A, "chat-1"), contextA),
+    );
+    assert.equal(changedTurn.blocker.code, "permissions_changed");
+    assert.equal(changedTurn.agentCalled, false);
+
+    const revalidated = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-1",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(revalidated.ok, true);
+    assert.deepEqual(
+        revalidated.ok && revalidated.binding.permissions.memory,
+        { read: false, write: false, scope: "none" },
+    );
+    const afterRevalidate = expectCompleted(
+        await service.handleMessage(normalizedMessage("disabled after revalidate", OWNER_A, "chat-1"), contextA),
+    );
+    assert.equal(afterRevalidate.hostSessionId, out1.hostSessionId);
+    assert.equal(host.memoryReads, 2);
+    assert.equal(host.memoryWrites.length, 0);
+
+    host.setAgentConfig(AGENT, { enable_memory: true, memory_write: false, memory_scope: "none" });
+    const originalPreferences = structuredClone(host.preferenceDefinitions);
+    host.preferenceDefinitions = originalPreferences.filter((pref) => pref.name !== "memory_scope");
+    const noScopeControl = await service.setBinding({
+        botId: BOT_A,
+        chatId: "chat-4",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "PRIVATE",
+    });
+    assert.equal(noScopeControl.ok, false);
+    assert.equal(noScopeControl.ok === false && noScopeControl.blocker.code, "memory_controls_unsupported");
+    host.preferenceDefinitions = originalPreferences;
+
+    const groupService = new ConversationService({
+        host,
+        store: createEnconvoKvBindingStore(new FakeEnconvoNative()),
+        now: () => 1797335000000,
+        groupsMode: "simulated",
+    });
+    const groupBinding = await groupService.setBinding({
+        botId: BOT_A,
+        chatId: "group-1",
+        projectId: "proj-alpha",
+        agentKey: AGENT,
+        chatType: "GROUP",
+        groupClearedKnowledgeBases: ["kb-cleared"],
+    });
+    assert.equal(groupBinding.ok, false);
+    assert.equal(groupBinding.ok === false && groupBinding.blocker.code, "memory_policy_not_disabled");
 });
 
 test("blocks a second chat when the host session id would be shared with another Binding", async () => {

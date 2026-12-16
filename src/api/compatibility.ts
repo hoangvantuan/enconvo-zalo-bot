@@ -7,6 +7,7 @@ import { runWorkerCompatibilityCheck } from "../compatibility/enconvo-runtime.ts
  * turn, "resume" after a worker restart to continue the same session, "status"
  * to read saved evidence, or "auto" to resume or recheck after an upgrade.
  * Memory read and write both default to false; write stays off.
+ * Read enabled requires Project-only memory_scope=none; shared or unclear scope blocks.
  *
  * @param {Request} request - Request object, body is {@link CompatibilityParams}
  */

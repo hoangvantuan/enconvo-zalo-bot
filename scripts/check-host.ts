@@ -17,7 +17,7 @@ function usage(): string {
         "  --project-id <id>                     Explicit isolated test Project id",
         "  --agent-key <ext|cmd>                 Agent command key",
         "  --isolated-test-project               Confirm the Project is an isolated test Project",
-        "  --memory-read[=<bool>]                Requested Memory read access (default: false)",
+        "  --memory-read[=<bool>]                Requested Memory read access; read=true requires memory_scope=none (default: false)",
         "  --memory-write[=<bool>]               Requested Memory write access (must stay false)",
         "  --model <label>                       Model label recorded for reproducibility",
         "  --host-url <url>                      Local API base URL (default: http://127.0.0.1:54535)",

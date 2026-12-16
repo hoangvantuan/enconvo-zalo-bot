@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { HostClient } from "../compatibility/types.ts";
+import { evaluateMemoryPolicy } from "../memory-policy.ts";
 import type { AuthorizedMessageContext, NormalizedInboundMessage } from "../pairing/types.ts";
 import {
     parseNativeQuestion,
@@ -46,9 +47,6 @@ type IsolationResult =
     | { ok: true; value: ResolvedIsolation }
     | { ok: false; blocker: ConversationBlocker };
 
-const READ_MEMORY_KEY = "enable_memory";
-const WRITE_MEMORY_KEY = "memory_write";
-
 function isRecord(value: unknown): value is Record<string, any> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -62,12 +60,6 @@ function toBoolean(value: unknown): boolean {
     if (value === true || value === "true") return true;
     if (value === false || value === "false" || value === undefined || value === null) return false;
     return Boolean(value);
-}
-
-function toBooleanStrict(value: unknown): boolean | null {
-    if (value === true || value === "true") return true;
-    if (value === false || value === "false") return false;
-    return null;
 }
 
 function toStringArray(value: unknown): string[] {
@@ -295,6 +287,7 @@ function interpretAgentResponse(response: unknown, scope: OutcomeScope): Convers
 async function resolveIsolation(
     host: HostClient,
     expected: { workspaceId?: string; projectId: string; agentKey: string },
+    options?: { allowProjectReadOnly?: boolean },
 ): Promise<IsolationResult> {
     // Workspace: resolve current only and reject an explicit mismatch, never fall back.
     let workspaceResponse: unknown;
@@ -372,33 +365,13 @@ async function resolveIsolation(
         isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
             ? preferencesResponse.preferences.filter(isRecord)
             : [];
-    const hasReadControl = preferences.some((pref) => pref.name === READ_MEMORY_KEY);
-    const hasWriteControl = preferences.some((pref) => pref.name === WRITE_MEMORY_KEY);
-    if (!hasReadControl || !hasWriteControl) {
-        return {
-            ok: false,
-            blocker: blocker(
-                "memory_controls_unsupported",
-                "The host does not expose separate Memory read and write controls.",
-            ),
-        };
-    }
-    const effectiveRead = toBooleanStrict(unwrapValue(configResponse[READ_MEMORY_KEY]));
-    const effectiveWrite = toBooleanStrict(unwrapValue(configResponse[WRITE_MEMORY_KEY]));
-    if (effectiveRead === null || effectiveWrite === null) {
-        return {
-            ok: false,
-            blocker: blocker("memory_controls_mismatch", "Memory read/write values could not be read as booleans."),
-        };
-    }
-    if (effectiveRead !== false || effectiveWrite !== false) {
-        return {
-            ok: false,
-            blocker: blocker(
-                "memory_policy_not_disabled",
-                "Memory read and write must both be disabled before this binding may run.",
-            ),
-        };
+    const memoryResult = evaluateMemoryPolicy({
+        config: configResponse,
+        preferences,
+        allowProjectReadOnly: options?.allowProjectReadOnly === true,
+    });
+    if (!memoryResult.ok) {
+        return { ok: false, blocker: blocker(memoryResult.code, memoryResult.detail) };
     }
 
     const rawTools = unwrapValue(configResponse.tool_access);
@@ -406,7 +379,11 @@ async function resolveIsolation(
     const toolsMode = typeof toolPolicy.mode === "string" && toolPolicy.mode.trim() ? toolPolicy.mode.trim() : "auto";
     const kbScopeRaw = unwrapValue(configResponse.kb_scope);
     const permissions: BindingPermissions = {
-        memory: { read: false, write: false },
+        memory: {
+            read: memoryResult.policy.read,
+            write: memoryResult.policy.write,
+            scope: memoryResult.policy.scope,
+        },
         toolsMode,
         toolsPolicyHash: sha256(JSON.stringify(stableValue(toolPolicy))),
         sources: {
@@ -507,7 +484,11 @@ export class ConversationService {
         }
 
         return this.serialize(`${botId}\u0000${chatId}`, async () => {
-            const isolation = await resolveIsolation(this.host, { workspaceId, projectId, agentKey });
+            const isolation = await resolveIsolation(
+                this.host,
+                { workspaceId, projectId, agentKey },
+                { allowProjectReadOnly: requestedChatType === "PRIVATE" },
+            );
             if (!isolation.ok) {
                 // Workspace, Project, Agent, permissions or Memory evidence failed; no Binding is saved.
                 return { ok: false, blocker: isolation.blocker };
@@ -750,11 +731,15 @@ export class ConversationService {
             );
         }
 
-        const isolation = await resolveIsolation(this.host, {
-            workspaceId: binding.workspaceId,
-            projectId: binding.projectId,
-            agentKey: binding.agentKey,
-        });
+        const isolation = await resolveIsolation(
+            this.host,
+            {
+                workspaceId: binding.workspaceId,
+                projectId: binding.projectId,
+                agentKey: binding.agentKey,
+            },
+            { allowProjectReadOnly: binding.chatType === "PRIVATE" },
+        );
         if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
         if (
             binding.chatType === "GROUP" &&
@@ -1296,11 +1281,15 @@ export class ConversationService {
                     };
                 }
             }
-            const isolation = await resolveIsolation(this.host, {
-                workspaceId: binding.workspaceId,
-                projectId: binding.projectId,
-                agentKey: binding.agentKey,
-            });
+            const isolation = await resolveIsolation(
+                this.host,
+                {
+                    workspaceId: binding.workspaceId,
+                    projectId: binding.projectId,
+                    agentKey: binding.agentKey,
+                },
+                { allowProjectReadOnly: binding.chatType === "PRIVATE" },
+            );
             if (!isolation.ok) return { ok: false, blocker: isolation.blocker };
             if (binding.chatType === "GROUP") {
                 if (this.groupsMode !== "simulated") {

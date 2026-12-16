@@ -6,7 +6,7 @@ Status: **prepared, not executed**. No real Enconvo host, real Zalo bot token, p
 
 - Operator approves the isolated Target Workspace and one isolated test Project per scenario.
 - A test bot token is entered only through the plugin's protected `token` operator action; never paste it into logs, tickets, chat, issues or shell history.
-- Compatibility check from the actual background worker has passed for the target Project, Agent, tools, sources and separate Memory controls (both off).
+- Compatibility check from the actual background worker has passed for the target Project, Agent, tools, sources and Memory policy (both controls off, or native Project read-only `enable_memory=true`, `memory_scope=none`, `memory_write=false`).
 - For #15, the operator accepts temporary private-chat traffic to the test bot. For #16, the operator has a real bot eligible for Group access and two controlled test Groups; until all checks pass, Group bindings remain disabled.
 - Evidence is recorded as hashes, counts, timestamps, redacted error codes and operator observations. Never record message bodies, tokens, secret-bearing URLs, local paths, extracts, member identities outside the approved test record, or private file contents.
 
@@ -16,7 +16,7 @@ Run only with a test bot and controlled owner account. This scenario is independ
 
 1. **Preflight**
    - Run the plugin `compatibility_check` command against the isolated test Project and confirm a reproducible passed result with redacted evidence.
-   - Confirm Memory read and write are both disabled; verify the bound Agent turns do not read or write Memory.
+   - Confirm the Agent uses either both Memory controls off or native Project read-only Memory (`enable_memory=true`, `memory_scope=none`, `memory_write=false`); observe the bound Agent turns on the real host to confirm reads stay within the Project and writes stay off, because fake-host checks do not prove runtime Memory behavior.
    - Record host version, plugin version, provider/model label, account plan limits and the provider's documented retry/429/5xx behavior.
 2. **Intake and transport**
    - Exercise private text through authenticated webhook and then deliberately switch to polling; confirm only one consumer is active, conflicting webhooks are refused, and replay of one original message ID produces one Agent call and one logical reply across the switch and a host restart.

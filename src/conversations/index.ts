@@ -36,6 +36,7 @@ export {
     createEnconvoKvBindingStore,
 } from "./binding-store.ts";
 export type {
+    BindingMemoryPermissions,
     BindingPermissions,
     BindingSetInput,
     BindingSetResult,

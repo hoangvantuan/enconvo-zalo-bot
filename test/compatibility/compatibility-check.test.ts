@@ -106,6 +106,7 @@ test("resolves Workspace, Project, agent, tools, sources and Memory policy, then
         memory: {
             read: false,
             write: false,
+            scope: "all",
             defaults: { read: false, write: false },
             controls: { readKey: "enable_memory", writeKey: "memory_write" },
         },
@@ -558,6 +559,7 @@ test("enforces independent Memory controls: default disabled access blocks misma
         host.setAgentConfig("chat_with_ai|chat_command", {
             enable_memory: true,
             memory_write: false,
+            memory_scope: "none",
         });
         const stateFile = tempStateFile(subtest);
         const first = await start(host, stateFile, {
@@ -567,6 +569,7 @@ test("enforces independent Memory controls: default disabled access blocks misma
         assert.equal(first.result, "awaiting_resume");
         assert.equal(first.resolved?.memory.read, true);
         assert.equal(first.resolved?.memory.write, false);
+        assert.equal(first.resolved?.memory.scope, "none");
         assert.equal(first.assertions.disabledAccessProven, false);
         assert.equal(first.assertions.readOnlyNonLearningProven, true);
         const passed = await resume(host, stateFile);
@@ -574,6 +577,62 @@ test("enforces independent Memory controls: default disabled access blocks misma
         assert.equal(passed.assertions.readOnlyNonLearningProven, true);
         assert.equal(host.memoryReads, 2);
         assert.equal(host.memoryWrites.length, 0);
+    });
+
+    await t.test("blocks shared, missing or unclear Memory scope for read-only Project policy", async (subtest) => {
+        for (const scenario of [
+            { name: "shared scope", patch: { memory_scope: "all" }, code: "memory_policy_not_disabled" },
+            { name: "missing scope value", patch: { memory_scope: undefined }, code: "memory_controls_mismatch" },
+            { name: "empty scope value", patch: { memory_scope: "" }, code: "memory_controls_mismatch" },
+            { name: "unknown scope value", patch: { memory_scope: "team" }, code: "memory_policy_not_disabled" },
+            { name: "missing scope control", patch: { memory_scope: "none" }, code: "memory_controls_unsupported", removeScopeControl: true },
+        ]) {
+            await subtest.test(scenario.name, async (st) => {
+                const host = new FakeEnconvoHost();
+                host.setAgentConfig("chat_with_ai|chat_command", {
+                    enable_memory: true,
+                    memory_write: false,
+                    ...scenario.patch,
+                });
+                if (scenario.removeScopeControl) {
+                    host.preferenceDefinitions = host.preferenceDefinitions.filter((pref) => pref.name !== "memory_scope");
+                }
+                const report = await start(host, tempStateFile(st), {
+                    ...TARGET,
+                    memory: { read: true, write: false },
+                });
+                assert.equal(report.result, "blocked");
+                assert.equal(report.reason, scenario.code);
+                assert.equal(report.assertions.memoryPolicyMatches, false);
+                assert.equal(report.assertions.disabledAccessProven, false);
+                assert.equal(report.assertions.readOnlyNonLearningProven, false);
+                assert.equal(host.sessionCalls().length, 0);
+                assert.equal(host.agentCalls().length, 0);
+            });
+        }
+    });
+
+    await t.test("blocks resume when Project read-only Memory scope changes", async (subtest) => {
+        const host = new FakeEnconvoHost();
+        host.setAgentConfig("chat_with_ai|chat_command", {
+            enable_memory: true,
+            memory_write: false,
+            memory_scope: "none",
+        });
+        const stateFile = tempStateFile(subtest);
+        const first = await start(host, stateFile, {
+            ...TARGET,
+            memory: { read: true, write: false },
+        });
+        assert.equal(first.result, "awaiting_resume");
+        host.setAgentConfig("chat_with_ai|chat_command", { memory_scope: "all" });
+        const callsBefore = host.calls.length;
+        const second = await resume(host, stateFile);
+        assert.equal(second.result, "blocked");
+        assert.equal(second.reason, "memory_policy_not_disabled");
+        assert.equal(second.assertions.disabledAccessProven, false);
+        assert.equal(second.assertions.readOnlyNonLearningProven, false);
+        assert.equal(host.calls.slice(callsBefore).some((call) => call.route === "agent/call"), false);
     });
 
     await t.test("memory_scope=none with read on and write off is only the isolated read-only Project check", async (subtest) => {
@@ -591,6 +650,7 @@ test("enforces independent Memory controls: default disabled access blocks misma
         assert.equal(first.result, "awaiting_resume");
         assert.equal(first.resolved?.memory.read, true);
         assert.equal(first.resolved?.memory.write, false);
+        assert.equal(first.resolved?.memory.scope, "none");
         assert.equal(first.resolved?.project.isolatedTestProject, true);
         assert.equal(first.assertions.disabledAccessProven, false);
         assert.equal(first.assertions.readOnlyNonLearningProven, true);
@@ -696,6 +756,7 @@ test("redacted report stays reproducible and formatted text shows resolved facts
     assert.match(text, /Sources: kb_scope=only_chosen/);
     assert.match(text, /Memory read: false \(default false\)/);
     assert.match(text, /Memory write: false \(default false\)/);
+    assert.match(text, /Memory scope: all/);
     assert.equal(text.includes("ZB-"), false);
     assert.equal(text.includes("Acknowledged"), false);
     const evidenceText = JSON.stringify(passed.evidence);

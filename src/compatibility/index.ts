@@ -1,4 +1,9 @@
 import crypto from "node:crypto";
+import {
+    READ_MEMORY_KEY,
+    WRITE_MEMORY_KEY,
+    evaluateMemoryPolicy,
+} from "../memory-policy.ts";
 import type {
     CompatibilityAssertions,
     CompatibilityBlocker,
@@ -38,9 +43,6 @@ export { createHttpHostClient, HostRouteError } from "./host.ts";
 export { PLUGIN_VERSION } from "./version.ts";
 
 import { DEFAULT_MEMORY_POLICY } from "./types.ts";
-
-const READ_MEMORY_KEY = "enable_memory" as const;
-const WRITE_MEMORY_KEY = "memory_write" as const;
 
 function sha256(value: string): string {
     return crypto.createHash("sha256").update(value).digest("hex");
@@ -92,12 +94,6 @@ function toBoolean(value: unknown): boolean {
     if (value === true || value === "true") return true;
     if (value === false || value === "false" || value === undefined || value === null) return false;
     return Boolean(value);
-}
-
-function toBooleanStrict(value: unknown): boolean | null {
-    if (value === true || value === "true") return true;
-    if (value === false || value === "false") return false;
-    return null;
 }
 
 function toStringArray(value: unknown): string[] {
@@ -276,44 +272,30 @@ async function resolveTarget(
         isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
             ? preferencesResponse.preferences.filter(isRecord)
             : [];
-    const hasReadControl = preferences.some((pref) => pref.name === READ_MEMORY_KEY);
-    const hasWriteControl = preferences.some((pref) => pref.name === WRITE_MEMORY_KEY);
-    assertions.memoryControlsSeparate = hasReadControl && hasWriteControl;
-    if (!assertions.memoryControlsSeparate) {
-        return {
-            assertions,
-            blocker: {
-                code: "memory_controls_unsupported",
-                detail: "The host does not expose separate Memory read and write controls.",
-            },
-        };
-    }
-
-    const effectiveRead = toBooleanStrict(unwrapValue(configResponse[READ_MEMORY_KEY]));
-    const effectiveWrite = toBooleanStrict(unwrapValue(configResponse[WRITE_MEMORY_KEY]));
     const requestedRead = target.memory.read;
     const requestedWrite = target.memory.write;
-    if (effectiveRead === null || effectiveWrite === null) {
+    assertions.memoryControlsSeparate =
+        preferences.some((pref) => pref.name === READ_MEMORY_KEY) &&
+        preferences.some((pref) => pref.name === WRITE_MEMORY_KEY);
+    const memoryResult = evaluateMemoryPolicy({
+        config: configResponse,
+        preferences,
+        allowProjectReadOnly: true,
+        requested: { read: requestedRead, write: requestedWrite },
+    });
+    if (!memoryResult.ok) {
         return {
             assertions,
             blocker: {
-                code: "memory_controls_mismatch",
-                detail: "The host's effective Memory read/write values could not be read as booleans.",
+                code: memoryResult.code,
+                detail: memoryResult.detail,
             },
         };
     }
-    if (effectiveRead !== requestedRead || effectiveWrite !== requestedWrite) {
-        return {
-            assertions,
-            blocker: {
-                code: "memory_controls_mismatch",
-                detail: "The host's effective Memory read/write settings do not match the requested policy.",
-            },
-        };
-    }
+    const memory = memoryResult.policy;
     assertions.memoryPolicyMatches = true;
-    assertions.disabledAccessProven = requestedRead === false && requestedWrite === false;
-    assertions.readOnlyNonLearningProven = requestedRead === true && requestedWrite === false;
+    assertions.disabledAccessProven = !memory.read && !memory.write;
+    assertions.readOnlyNonLearningProven = memory.read && !memory.write;
 
     const resolved: ResolvedCompatibilityTarget = {
         workspace: {
@@ -338,8 +320,9 @@ async function resolveTarget(
         },
         sources,
         memory: {
-            read: requestedRead,
-            write: requestedWrite,
+            read: memory.read,
+            write: memory.write,
+            scope: memory.scope,
             defaults: { read: DEFAULT_MEMORY_POLICY.read, write: DEFAULT_MEMORY_POLICY.write },
             controls: { readKey: READ_MEMORY_KEY, writeKey: WRITE_MEMORY_KEY },
         },
@@ -1099,6 +1082,7 @@ export function formatCompatibilityReport(report: CompatibilityReport): string {
         );
         lines.push(`Memory read: ${memory.read} (default ${memory.defaults.read})`);
         lines.push(`Memory write: ${memory.write} (default ${memory.defaults.write})`);
+        lines.push(`Memory scope: ${memory.scope ?? "unknown"}`);
     }
     lines.push(`Synthetic turns: ${report.evidence.turnCount}`);
     lines.push(
