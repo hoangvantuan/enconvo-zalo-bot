@@ -21,6 +21,11 @@ export interface BindingPermissions {
     sources: BindingSources;
 }
 
+export interface GroupAccessPolicy {
+    enabled: true;
+    clearedKnowledgeBases: string[];
+}
+
 /**
  * A verified association of one bot + conversation to one Project and Agent.
  * The plugin keeps only routing metadata and the host session reference; the
@@ -30,7 +35,7 @@ export interface ConversationBinding {
     schemaVersion: 1;
     botId: string;
     chatId: string;
-    chatType: "PRIVATE";
+    chatType: "PRIVATE" | "GROUP";
     workspaceId: string;
     projectId: string;
     agentKey: string;
@@ -38,6 +43,7 @@ export interface ConversationBinding {
     revision: number;
     generation: number;
     hostSessionId: string | null;
+    group?: GroupAccessPolicy;
     lastResetCommandId?: string | null;
     createdAt: number;
     updatedAt: number;
@@ -50,6 +56,7 @@ export interface BindingSetInput {
     agentKey: string;
     workspaceId?: string;
     chatType?: string;
+    groupClearedKnowledgeBases?: string[];
 }
 
 export type BindingSetResult =
@@ -57,6 +64,12 @@ export type BindingSetResult =
     | { ok: false; blocker: ConversationBlocker };
 
 import type { HostQuestion } from "./clarification.ts";
+
+export interface AgentAttachmentOutput {
+    fileName?: string;
+    mimeType?: string;
+    dataBase64?: string;
+}
 
 export type ConversationOutcome =
     | {
@@ -69,6 +82,7 @@ export type ConversationOutcome =
           bindingRevision: number;
           bindingGeneration: number;
           answer: string;
+          attachments?: AgentAttachmentOutput[];
       }
     | {
           status: "question";
@@ -146,7 +160,7 @@ export interface DeliveryRecheckInput {
     bindingGeneration: number;
     hostSessionId: string;
     ownerUserId: string;
-    itemKind?: "answer" | "command";
+    itemKind?: "answer" | "command" | "notice";
 }
 
 export type DeliveryRecheckResult =
@@ -198,7 +212,7 @@ export interface PendingQuestionInput {
     hostSessionId: string;
     questionId: string;
     originSeq: number;
-    kind: "host" | "approval" | "overdue";
+    kind: "host" | "approval" | "overdue" | "attachment";
     status: "awaiting_question" | "awaiting_approval" | "closed_prompt" | "paused";
     title: string;
     message: string;
@@ -221,7 +235,7 @@ export interface StoredPendingQuestion {
     hostSessionId: string;
     questionId: string;
     originSeq: number;
-    kind: "host" | "approval" | "overdue";
+    kind: "host" | "approval" | "overdue" | "attachment";
     status: "awaiting_question" | "awaiting_approval" | "closed_prompt" | "paused";
     title: string;
     message: string;
@@ -245,6 +259,36 @@ export interface StoredPendingFollowup {
     eventDate: number;
     text: string;
     sourceMessageId: string;
+}
+
+export interface StoredAttachment {
+    id: number;
+    attachmentRef: string;
+    botId: string;
+    chatId: string;
+    chatType: string;
+    messageId: string;
+    eventKind: string;
+    sourceUrlCipher: string;
+    fileName: string;
+    state: "pending" | "downloading" | "secured" | "rejected" | "expired";
+    errorCode: string | null;
+    mimeType: string | null;
+    mediaKind: "image" | "document" | null;
+    sizeBytes: number | null;
+    width: number | null;
+    height: number | null;
+    pageCount: number | null;
+    sha256: string | null;
+    cipherFile: string | null;
+    extractCipher: string | null;
+    retentionMs: number;
+    receivedAt: number;
+    expiresAt: number;
+    securedAt: number | null;
+    updatedAt: number;
+    bindingRevision: number;
+    bindingGeneration: number;
 }
 
 export interface BindingStore {

@@ -51,6 +51,13 @@ export interface NormalizedInboundMessage {
     from: { id: string; displayName: string; isBot: boolean };
     chat: { id: string; type: string };
     text: string | null;
+    media?: {
+        kind: "image" | "file";
+        url: string;
+        fileName?: string;
+    };
+    mentions?: Array<{ id: string; isBot: boolean }>;
+    replyTo?: { messageId?: string; fromId: string; isBot: boolean };
 }
 
 export interface AuthorizedMessageContext {

@@ -101,6 +101,41 @@ export class ZaloBotApi {
         return this.call(token, "sendMessage", { chat_id: chatId, text }, undefined, this.requestTimeoutMs);
     }
 
+    async sendPhoto(
+        token: string,
+        chatId: string,
+        bytes: Uint8Array,
+        fileName: string,
+        mimeType: string,
+    ): Promise<unknown> {
+        return this.callMultipart(token, "sendPhoto", "photo", chatId, bytes, fileName, mimeType);
+    }
+
+    async sendFile(
+        token: string,
+        chatId: string,
+        bytes: Uint8Array,
+        fileName: string,
+        mimeType: string,
+    ): Promise<unknown> {
+        return this.callMultipart(token, "sendFile", "file", chatId, bytes, fileName, mimeType);
+    }
+
+    private async callMultipart(
+        token: string,
+        method: string,
+        fileField: string,
+        chatId: string,
+        bytes: Uint8Array,
+        fileName: string,
+        mimeType: string,
+    ): Promise<unknown> {
+        const form = new FormData();
+        form.set("chat_id", chatId);
+        form.set(fileField, new Blob([Buffer.from(bytes)], { type: mimeType }), fileName);
+        return this.request(token, method, form, undefined, this.requestTimeoutMs);
+    }
+
     async getUpdates(token: string, timeoutSeconds: number, signal?: AbortSignal): Promise<unknown> {
         const timeoutPromise = AbortSignal.timeout((timeoutSeconds + 5) * 1000);
         const combined = signal ? AbortSignal.any([signal, timeoutPromise]) : timeoutPromise;
@@ -118,6 +153,17 @@ export class ZaloBotApi {
         signal: AbortSignal | undefined,
         timeoutMs: number | undefined,
     ): Promise<unknown> {
+        return this.request(token, method, JSON.stringify(body), signal, timeoutMs, true);
+    }
+
+    private async request(
+        token: string,
+        method: string,
+        body: string | FormData,
+        signal: AbortSignal | undefined,
+        timeoutMs: number | undefined,
+        json = false,
+    ): Promise<unknown> {
         const url = `${this.baseUrl}/bot${encodeURIComponent(token)}/${method}`;
         const effectiveSignal = signal && timeoutMs
             ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -128,8 +174,8 @@ export class ZaloBotApi {
         try {
             response = await this.fetchImpl(url, {
                 method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify(body),
+                ...(json ? { headers: { "content-type": "application/json" } } : {}),
+                body,
                 signal: effectiveSignal,
             });
         } catch (error) {

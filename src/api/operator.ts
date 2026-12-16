@@ -22,7 +22,9 @@ interface OperatorParams {
         | "delivery/list"
         | "delivery/reconcile"
         | "maintenance/pause"
-        | "maintenance/resume";
+        | "maintenance/resume"
+        | "retention/set"
+        | "media/purge";
     /** Verified Enconvo bot id; required when more than one bot is configured. */
     botId?: string;
     /** Official Zalo Bot token for the `token` action. */
@@ -53,6 +55,12 @@ interface OperatorParams {
     outcome?: "delivered" | "not_delivered";
     /** Optional external receipt id when confirming a delivered chunk. */
     receiptId?: string;
+    /** Positive integer retention amount for `retention/set`. */
+    retentionValue?: number;
+    /** "hours" or "days" for `retention/set`. */
+    retentionUnit?: string;
+    /** Explicit sources cleared for the whole destination Group on `binding/set`. */
+    groupClearedKnowledgeBases?: string[];
 }
 
 type BodyKey =
@@ -69,7 +77,10 @@ type BodyKey =
     | "outcome"
     | "receiptId"
     | "url"
-    | "replaceExisting";
+    | "replaceExisting"
+    | "retentionValue"
+    | "retentionUnit"
+    | "groupClearedKnowledgeBases";
 
 type ActionRoute = {
     method: "GET" | "POST";
@@ -92,7 +103,7 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "binding/set": {
         method: "POST",
         path: "/operator/binding/set",
-        bodyKeys: ["chatId", "projectId", "agentKey", "workspaceId", "chatType"],
+        bodyKeys: ["chatId", "projectId", "agentKey", "workspaceId", "chatType", "groupClearedKnowledgeBases"],
     },
     "binding/get": { method: "POST", path: "/operator/binding/get", bodyKeys: ["chatId"] },
     "binding/list": { method: "POST", path: "/operator/binding/list" },
@@ -105,6 +116,12 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     },
     "maintenance/pause": { method: "POST", path: "/operator/maintenance/pause" },
     "maintenance/resume": { method: "POST", path: "/operator/maintenance/resume" },
+    "retention/set": {
+        method: "POST",
+        path: "/operator/retention/set",
+        bodyKeys: ["retentionValue", "retentionUnit"],
+    },
+    "media/purge": { method: "POST", path: "/operator/media/purge" },
 };
 
 function noStoreJson(status: number, body: unknown): Response {
@@ -124,7 +141,8 @@ function noStoreJson(status: number, body: unknown): Response {
  * `token`, `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`,
  * `pairing/confirm`, `pairing/reject`, `disconnect`, `binding/set`,
  * `binding/get`, `binding/list`, `binding/remove`, `delivery/list`,
- * `delivery/reconcile`, `maintenance/pause` and `maintenance/resume`. Responses
+ * `delivery/reconcile`, `maintenance/pause`, `maintenance/resume`,
+ * `retention/set` and `media/purge`. Responses
  * never contain a bot token, message body, file path or raw chat id. When more
  * than one verified bot is configured, `botId` must be supplied explicitly;
  * ambiguous requests are refused.

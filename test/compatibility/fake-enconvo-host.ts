@@ -6,6 +6,8 @@
  * flags. Tests inject it as the public host boundary.
  */
 
+import { createHash } from "node:crypto";
+
 export interface FakeProject {
     id: string;
     title: string;
@@ -50,6 +52,16 @@ export interface RecordedHostCall {
     params: any;
 }
 
+export interface FakeStagedContextFile {
+    attachmentRef: string;
+    fileName: string;
+    mimeType: string;
+    kind: "image" | "document";
+    sizeBytes: number;
+    sha256: string;
+    stagedReference: string;
+}
+
 export interface FakeEnconvoHostOptions {
     workspaceId?: string;
     workspaceName?: string;
@@ -91,6 +103,10 @@ export class FakeEnconvoHost {
     storedSessionProjectOverride: string | null | undefined = undefined;
     agentAnswerOverride: ((token: string | null, params: any) => string) | null = null;
     agentCallOverride: ((params: any, session: FakeSession) => any) | null = null;
+    stagedContextFiles: FakeStagedContextFile[] = [];
+    contextStageFailure: string | null = null;
+    mediaInterpretOverride: ((input: any) => any) | null = null;
+    mediaInterpretCalls: Array<{ fileName: string; kind: string; sizeBytes: number; mimeType: string }> = [];
     agentCallGate: Promise<void> | null = null;
     agentIdentityOverride: string | null = null;
     agentStatusOverride: string | null = null;
@@ -155,6 +171,48 @@ export class FakeEnconvoHost {
 
     agentCalls(): RecordedHostCall[] {
         return this.calls.filter((call) => call.route === "agent/call");
+    }
+
+    async stageContextFiles(input: {
+        botId: string;
+        chatId: string;
+        sessionId: string;
+        bindingRevision: number;
+        bindingGeneration: number;
+        ownerUserId: string;
+        files: Array<{
+            attachmentRef: string;
+            fileName: string;
+            mimeType: string;
+            kind: "image" | "document";
+            sizeBytes: number;
+            bytes: Uint8Array;
+        }>;
+    }): Promise<{ ok: true; contextFiles: Array<{ reference: string; name: string; kind: "image" | "document"; mimeType: string; sizeBytes: number }> } | { ok: false; code: string }> {
+        this.calls.push({ route: "media/stage_context_files", params: { botId: input.botId, sessionId: input.sessionId, bindingRevision: input.bindingRevision, bindingGeneration: input.bindingGeneration, ownerUserId: input.ownerUserId, count: input.files.length } });
+        if (this.contextStageFailure) return { ok: false, code: this.contextStageFailure };
+        const contextFiles = [];
+        for (const file of input.files) {
+            const digest = createHash("sha256").update(file.bytes).digest("hex");
+            const reference = `ctx-${createHash("sha256").update(`${input.sessionId}\u0000${file.attachmentRef}`).digest("hex").slice(0, 16)}`;
+            this.stagedContextFiles.push({
+                attachmentRef: file.attachmentRef,
+                fileName: file.fileName,
+                mimeType: file.mimeType,
+                kind: file.kind,
+                sizeBytes: file.sizeBytes,
+                sha256: digest,
+                stagedReference: reference,
+            });
+            contextFiles.push({ reference, name: file.fileName, kind: file.kind, mimeType: file.mimeType, sizeBytes: file.sizeBytes });
+        }
+        return { ok: true, contextFiles };
+    }
+
+    async interpret(input: any): Promise<any> {
+        this.mediaInterpretCalls.push({ fileName: String(input.fileName ?? ""), kind: String(input.kind ?? ""), sizeBytes: input.bytes?.byteLength ?? 0, mimeType: String(input.mimeType ?? "") });
+        if (this.mediaInterpretOverride) return this.mediaInterpretOverride(input);
+        return { readable: false, reason: "fake_unreadable" };
     }
 
     async call(route: string, params: Record<string, any> = {}): Promise<unknown> {

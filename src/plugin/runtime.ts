@@ -50,6 +50,8 @@ export interface ZaloBotPluginRuntimeOptions {
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
     timeZone?: string;
+    groupsMode?: "disabled" | "simulated";
+    media?: import("../conversations/media.ts").ZaloBotMediaOptions;
 }
 
 export interface ZaloBotPluginRuntime {
@@ -111,6 +113,8 @@ export async function createZaloBotPluginRuntime(
         deliveryRetryBaseMs: options.deliveryRetryBaseMs,
         deliveryMaxAttempts: options.deliveryMaxAttempts,
         timeZone: options.timeZone,
+        groupsMode: options.groupsMode,
+        media: options.media,
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),

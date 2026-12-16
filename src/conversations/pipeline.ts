@@ -21,13 +21,28 @@ import {
     resolveNewTimeReply,
     resolveTimeZone,
 } from "./clarification.ts";
-import type { ConversationOutcome, QuestionContinuationScope, StoredPendingQuestion } from "./types.ts";
+import type {
+    ConversationBinding,
+    ConversationOutcome,
+    QuestionContinuationScope,
+    StoredAttachment,
+    StoredPendingQuestion,
+} from "./types.ts";
 import type { ConversationService } from "./service.ts";
 import { classifyDeliveryFailure, extractReceiptId, splitUnicodeText } from "./delivery.ts";
+import {
+    inspectMediaBytes,
+    mediaLimitFor,
+    type StagedContextFile,
+    type ZaloBotMediaOptions,
+} from "./media.ts";
+import { ConversationMedia } from "./media-runtime.ts";
+import type { EnconvoNativeApi } from "../pairing/enconvo-adapters.ts";
 import type {
     ConversationSummary,
     DeliveryItemView,
     EnqueueInboundInput,
+    OutboxMediaInput,
     ReconcileResumeSummary,
     ResultRouting,
     SqliteConversationStore,
@@ -38,6 +53,17 @@ import type {
 export interface AuthorizationSnapshot {
     bot: VerifiedBot | null;
     owner: OwnerRecord | null;
+}
+
+export interface OutboundMediaSendInput {
+    botId: string;
+    token: string;
+    chatId: string;
+    bytes: Uint8Array;
+    fileName: string;
+    mimeType: string;
+    messageId: string;
+    chunkIndex: number;
 }
 
 export interface ConversationPipelineOptions {
@@ -51,6 +77,12 @@ export interface ConversationPipelineOptions {
         messageId: string;
         chunkIndex: number;
     }) => Promise<unknown>;
+    sendPhoto?: (input: OutboundMediaSendInput) => Promise<unknown>;
+    sendFile?: (input: OutboundMediaSendInput) => Promise<unknown>;
+    native?: Pick<EnconvoNativeApi, "KV" | "EncryptUtils">;
+    dataDir?: string;
+    media?: ZaloBotMediaOptions;
+    groupsMode?: "disabled" | "simulated";
     getAuthorization: (botId: string) => Promise<AuthorizationSnapshot | null>;
     getToken: (botId: string) => Promise<string | null>;
     logger?: LogSink;
@@ -119,7 +151,11 @@ export class ConversationPipeline {
     private readonly store: SqliteConversationStore;
     private readonly conversations: ConversationService;
     private readonly sendMessage: ConversationPipelineOptions["sendMessage"];
+    private readonly sendPhoto?: ConversationPipelineOptions["sendPhoto"];
+    private readonly sendFile?: ConversationPipelineOptions["sendFile"];
     private readonly getAuthorization: ConversationPipelineOptions["getAuthorization"];
+    private readonly media: ConversationMedia | null;
+    private readonly groupsMode: "disabled" | "simulated";
     private readonly getToken: ConversationPipelineOptions["getToken"];
     private readonly logger: LogSink;
     private readonly onConversationOutcome?: (outcome: ConversationOutcome) => void;
@@ -139,7 +175,10 @@ export class ConversationPipeline {
         this.store = options.store;
         this.conversations = options.conversations;
         this.sendMessage = options.sendMessage;
+        this.sendPhoto = options.sendPhoto;
+        this.sendFile = options.sendFile;
         this.getAuthorization = options.getAuthorization;
+        this.groupsMode = options.groupsMode === "simulated" ? "simulated" : "disabled";
         this.getToken = options.getToken;
         this.logger = options.logger ?? defaultLogger;
         this.onConversationOutcome = options.onConversationOutcome;
@@ -149,7 +188,20 @@ export class ConversationPipeline {
         this.processingEnabled = options.processingEnabled !== false;
         this.timeZone = resolveTimeZone(options.timeZone);
         if (this.store.exists()) this.store.recover(this.now());
+        this.media =
+            options.native && options.dataDir
+                ? new ConversationMedia({
+                      store: this.store,
+                      native: options.native,
+                      dataDir: options.dataDir,
+                      media: options.media,
+                      now: this.now,
+                      logger: this.logger,
+                      onWork: () => this.requestSchedule(),
+                  })
+                : null;
         if (this.processingEnabled) this.requestSchedule();
+        this.media?.start();
     }
 
     async enqueue(
@@ -159,12 +211,57 @@ export class ConversationPipeline {
         const botId = typeof context.botId === "string" ? context.botId.trim() : "";
         const owner = context.owner;
         if (!botId || !owner) return "ignored";
-        if (message.chat?.type !== "PRIVATE") return "ignored";
+        if (message.chat?.type !== "PRIVATE" && message.chat?.type !== "GROUP") return "ignored";
         if (message.from?.isBot === true) return "ignored";
         if (message.from?.id !== owner.userId) return "ignored";
-        if (message.chat?.id !== owner.chatId) return "ignored";
-        if (message.eventName !== "message.text.received") return "ignored";
-        if (typeof message.text !== "string") return "ignored";
+        const isGroup = message.chat.type === "GROUP";
+        const allowedEvents = new Set(["message.text.received", "message.image.received", "message.file.received"]);
+        if (!allowedEvents.has(message.eventName)) return "ignored";
+        const mediaDescriptor =
+            message.media && typeof message.media.url === "string" && message.media.url.length > 0
+                ? {
+                      kind: message.media.kind,
+                      url: message.media.url,
+                      ...(typeof message.media.fileName === "string" && message.media.fileName.trim().length > 0
+                          ? { fileName: message.media.fileName }
+                          : {}),
+                  }
+                : undefined;
+        if (message.eventName === "message.image.received" || message.eventName === "message.file.received") {
+            if (!mediaDescriptor) return "ignored";
+        }
+        if (!mediaDescriptor && typeof message.text !== "string") return "ignored";
+        let binding = null;
+        if (isGroup) {
+            if (this.groupsMode !== "simulated") {
+                this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
+                return "ignored";
+            }
+            binding = await this.conversations.getBinding(botId, message.chat.id);
+            if (!binding || binding.chatType !== "GROUP") {
+                this.log("warn", "group_message_rejected", { botId, code: "unbound_group" });
+                return "ignored";
+            }
+            const mentioned =
+                Array.isArray(message.mentions) &&
+                message.mentions.some((entry) => entry && entry.id === botId && entry.isBot === true);
+            const replied =
+                message.replyTo !== undefined &&
+                message.replyTo !== null &&
+                message.replyTo.fromId === botId &&
+                message.replyTo.isBot === true;
+            if (!mentioned && !replied) {
+                this.log("warn", "group_message_rejected", { botId, code: "not_addressed" });
+                return "ignored";
+            }
+        } else if (message.chat.id !== owner.chatId) {
+            return "ignored";
+        }
+        if (!binding && mediaDescriptor && !isGroup) {
+            binding = await this.conversations.getBinding(botId, message.chat.id);
+        }
+        const textValue = typeof message.text === "string" ? message.text : "";
+        const now = this.now();
         const input: EnqueueInboundInput = {
             botId,
             messageId: message.messageId,
@@ -175,24 +272,75 @@ export class ConversationPipeline {
             isBot: message.from.isBot,
             eventName: message.eventName,
             eventDate: message.date,
-            text: message.text,
+            text: textValue,
             ownerUserId: owner.userId,
             ownerChatId: owner.chatId,
-            command: detectCommand(message.text),
-            now: this.now(),
+            command: mediaDescriptor ? null : detectCommand(textValue),
+            now,
         };
-        const result = this.store.enqueueInbound(input);
+        let attachmentRows: ReturnType<ConversationMedia["prepareAttachments"]> = [];
+        if (mediaDescriptor && this.media) {
+            const prepared = this.media.prepareAttachments(
+                {
+                    message,
+                    botId,
+                    chatId: message.chat.id,
+                    chatType: isGroup ? "GROUP" : "PRIVATE",
+                    messageId: message.messageId,
+                    now,
+                    binding,
+                },
+                mediaDescriptor,
+            );
+            attachmentRows = await this.media.encryptSources(prepared, mediaDescriptor);
+        } else if (mediaDescriptor && !this.media) {
+            this.log("warn", "attachment_intake_unavailable", { botId });
+            return "ignored";
+        }
+        const result = this.store.enqueueInbound(input, attachmentRows);
         if (!result.accepted) return "duplicate";
         this.requestSchedule();
+        if (attachmentRows.length > 0) this.media?.requestDownloads();
         return "accepted";
     }
 
     summary(botId: string): ConversationSummary {
+        this.media?.purgeExpired();
         return this.store.summary(botId);
+    }
+
+    setRetention(
+        botId: string,
+        value: unknown,
+        unit: unknown,
+    ): { ok: boolean; error?: string; media: ReturnType<SqliteConversationStore["mediaSummary"]> } {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        if (!id) return { ok: false, error: "bot_id_required", media: this.store.mediaSummary("") };
+        if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+            return { ok: false, error: "invalid_retention_value", media: this.store.mediaSummary(id) };
+        }
+        const normalizedUnit = typeof unit === "string" ? unit.trim().toLowerCase() : "";
+        if (normalizedUnit !== "hours" && normalizedUnit !== "days") {
+            return { ok: false, error: "invalid_retention_unit", media: this.store.mediaSummary(id) };
+        }
+        const retentionMs = value * (normalizedUnit === "days" ? 24 * 60 * 60 * 1000 : 60 * 60 * 1000);
+        if (!Number.isSafeInteger(retentionMs) || retentionMs <= 0) {
+            return { ok: false, error: "invalid_retention_value", media: this.store.mediaSummary(id) };
+        }
+        this.store.setRetentionMs(id, retentionMs, this.now());
+        this.media?.scheduleExpiryTimer();
+        return { ok: true, media: this.store.mediaSummary(id) };
+    }
+
+    purgeMedia(botId: string): { ok: true; purged: number; media: ReturnType<SqliteConversationStore["mediaSummary"]> } {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        const purged = this.media ? this.media.purgeExpired() : 0;
+        return { ok: true, purged, media: this.store.mediaSummary(id) };
     }
 
     listDeliveries(botId: string): DeliveryListResult {
         const id = typeof botId === "string" ? botId.trim() : "";
+        this.media?.purgeExpired();
         return {
             ok: true,
             maintenance: id ? this.store.isMaintenance(id) : false,
@@ -247,6 +395,7 @@ export class ConversationPipeline {
                     };
                 }
                 if (result.changed) {
+                    this.media?.deleteCipherFiles(result.clearedMediaFiles);
                     this.log("info", "delivery_reconciled", {
                         botId: id,
                         chunkIndex,
@@ -346,6 +495,7 @@ export class ConversationPipeline {
                 activeChatIds.push(key.slice(separator + 1));
             }
         }
+        this.media?.purgeExpired();
         const reconciled = this.store.reconcileBeforeResume(id, activeChatIds, this.now());
         this.store.setMaintenance(id, false, this.now());
         this.log("info", "maintenance_resumed", { botId: id });
@@ -541,6 +691,7 @@ export class ConversationPipeline {
             this.log("warn", "conversation_reset_blocked", { botId: row.botId, code: reset.blocker.code });
             return;
         }
+        this.media?.invalidateConversation(row.botId, row.chatId);
         this.store.finishInbox(row.seq, "delivered", null, now);
         this.log("info", "conversation_reset", { botId: row.botId, held });
     }
@@ -605,25 +756,188 @@ export class ConversationPipeline {
         await this.processFreshTurn(row, auth!);
     }
 
+    private routingForRow(row: StoredInboundMessage, binding: ConversationBinding | null): ResultRouting {
+        return {
+            botId: row.botId,
+            chatId: row.chatId,
+            chatType: row.chatType === "GROUP" ? "GROUP" : "PRIVATE",
+            messageId: row.messageId,
+            ownerUserId: row.ownerUserId,
+            ownerChatId: row.ownerChatId,
+            projectId: binding?.projectId ?? "",
+            agentKey: binding?.agentKey ?? "",
+            bindingRevision: binding?.revision ?? 0,
+            bindingGeneration: binding?.generation ?? 0,
+            hostSessionId: binding?.hostSessionId ?? "",
+        };
+    }
+
+    private async persistPluginReply(
+        row: StoredInboundMessage,
+        binding: ConversationBinding | null,
+        text: string,
+        blockCode: string | null = null,
+        itemKind: "answer" | "command" | "notice" = "command",
+    ): Promise<void> {
+        const chunks = splitUnicodeText(text, 2000);
+        this.store.savePluginReply(row.seq, this.routingForRow(row, binding), chunks, this.now(), blockCode, itemKind);
+        if (blockCode) {
+            this.emit({
+                status: "blocked",
+                botId: row.botId,
+                chatId: row.chatId,
+                ...(binding ? { projectId: binding.projectId, agentKey: binding.agentKey, bindingRevision: binding.revision, bindingGeneration: binding.generation } : {}),
+                ...(binding?.hostSessionId ? { hostSessionId: binding.hostSessionId } : {}),
+                blocker: { code: blockCode, detail: "The message could not be processed; a neutral notice was sent." },
+                agentCalled: false,
+            });
+        }
+        this.requestSchedule();
+    }
+
+    private async validateAttachmentsForRow(
+        row: StoredInboundMessage,
+        attachments: StoredAttachment[],
+    ): Promise<{ ok: true; binding: ConversationBinding } | { ok: false }> {
+        if (!this.media || attachments.length === 0) return { ok: false };
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        const validation = this.media.validateForMessage(attachments, binding, {
+            botId: row.botId,
+            chatId: row.chatId,
+            ownerUserId: row.ownerUserId,
+            ownerChatId: row.ownerChatId,
+        });
+        if (!validation.ok) {
+            const message =
+                validation.code === "attachment_expired"
+                    ? "That attachment has expired. Please resend it."
+                    : validation.code === "attachment_rejected"
+                      ? "That attachment could not be secured. Please resend it."
+                      : "That attachment is no longer available in this conversation. Please resend it.";
+            this.media.purgeExpired();
+            await this.persistPluginReply(row, binding, message, validation.code);
+            this.log("warn", "attachment_unavailable", { botId: row.botId, code: validation.code });
+            return { ok: false };
+        }
+        if (!binding) return { ok: false };
+        return { ok: true, binding };
+    }
+
+    private async askAttachmentChoice(
+        row: StoredInboundMessage,
+        binding: ConversationBinding,
+        candidates: StoredAttachment[],
+    ): Promise<void> {
+        const limited = candidates.slice(0, 5);
+        const options = limited.map((attachment, index) => ({
+            label: `version ${index + 1}: ${attachment.fileName}`,
+            value: attachment.attachmentRef,
+            description: `${attachment.mediaKind ?? "file"}, ${attachment.sizeBytes ?? 0} bytes`,
+        }));
+        const prompt =
+            limited.length > 1
+                ? `I found ${limited.length} matching attachments. Which version should I use?`
+                : "I found a matching attachment. Is this the version you mean?";
+        const now = this.now();
+        const routing = this.routingForRow(row, binding);
+        this.store.savePluginPrompt(row.seq, routing, splitUnicodeText(prompt, 2000), now);
+        this.store.createPendingQuestion({
+            botId: row.botId,
+            chatId: row.chatId,
+            ownerUserId: row.ownerUserId,
+            ownerChatId: row.ownerChatId,
+            projectId: binding.projectId,
+            agentKey: binding.agentKey,
+            bindingRevision: binding.revision,
+            bindingGeneration: binding.generation,
+            hostSessionId: binding.hostSessionId ?? "",
+            questionId: `attachment:${row.messageId}`,
+            originSeq: row.seq,
+            kind: "attachment",
+            status: "awaiting_question",
+            title: "Attachment choice",
+            message: prompt,
+            mode: "select_or_input",
+            options,
+            multiple: false,
+            now,
+        });
+        this.requestSchedule();
+        this.log("info", "attachment_choice_asked", { botId: row.botId, candidates: limited.length });
+    }
+
     private async pendingScopeIsCurrent(row: StoredInboundMessage, pending: StoredPendingQuestion): Promise<boolean> {
         if (pending.botId !== row.botId || pending.chatId !== row.chatId) return false;
         if (pending.ownerUserId !== row.ownerUserId || pending.ownerChatId !== row.ownerChatId) return false;
-        if (pending.ownerChatId !== pending.chatId) return false;
+        if (pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
         const binding = await this.conversations.getBinding(row.botId, row.chatId);
         if (!binding) return false;
         if (binding.projectId !== pending.projectId || binding.agentKey !== pending.agentKey) return false;
         if (binding.revision !== pending.bindingRevision || binding.generation !== pending.bindingGeneration) return false;
+        if (pending.kind === "attachment") {
+            return !binding.hostSessionId || pending.hostSessionId === "" || binding.hostSessionId === pending.hostSessionId;
+        }
         return binding.hostSessionId === pending.hostSessionId;
     }
 
-    private async processFreshTurn(row: StoredInboundMessage, auth: AuthorizationSnapshot): Promise<void> {
+    private async processFreshTurn(
+        row: StoredInboundMessage,
+        auth: AuthorizationSnapshot,
+        overrides?: { text?: string; attachments?: StoredAttachment[] },
+    ): Promise<void> {
+        const storedAttachments = this.store.getAttachmentsForMessage(row.botId, row.messageId);
+        let selectedAttachments = overrides?.attachments ?? storedAttachments;
+        let effectiveText = overrides?.text ?? row.text ?? "";
+        if (selectedAttachments.length > 0) {
+            const validated = await this.validateAttachmentsForRow(row, selectedAttachments);
+            if (!validated.ok) return;
+            const binding = validated.binding;
+            if (effectiveText.trim().length === 0) {
+                const refs = selectedAttachments.map((entry) => entry.attachmentRef);
+                this.media!.recordContext({
+                    botId: row.botId,
+                    chatId: row.chatId,
+                    attachmentRefs: refs,
+                    binding,
+                });
+                await this.persistPluginReply(row, binding, "What would you like me to do with this attachment?");
+                this.log("info", "attachment_task_requested", { botId: row.botId });
+                return;
+            }
+        } else if (this.media && overrides?.attachments === undefined) {
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            if (binding) {
+                const selection = await this.media.selectAttachments(effectiveText, {
+                    botId: row.botId,
+                    chatId: row.chatId,
+                    binding,
+                });
+                if (selection.kind === "ambiguous") {
+                    await this.askAttachmentChoice(row, binding, selection.candidates);
+                    return;
+                }
+                if (selection.kind === "missing") {
+                    await this.persistPluginReply(
+                        row,
+                        binding,
+                        "No available attachment matched that request. Please resend the file or say which version you mean.",
+                        "attachment_missing",
+                    );
+                    this.log("info", "attachment_reference_missing", { botId: row.botId });
+                    return;
+                }
+                if (selection.kind === "selected") {
+                    selectedAttachments = selection.attachments;
+                }
+            }
+        }
         const message: NormalizedInboundMessage = {
             eventName: row.eventName,
             messageId: row.messageId,
             date: row.eventDate,
             from: { id: row.fromId, displayName: row.fromDisplayName, isBot: row.isBot },
             chat: { id: row.chatId, type: row.chatType },
-            text: row.text,
+            text: effectiveText,
         };
         const context: AuthorizedMessageContext = {
             botId: row.botId,
@@ -632,7 +946,30 @@ export class ConversationPipeline {
         };
         let outcome: ConversationOutcome;
         try {
-            outcome = await this.conversations.handleMessage(message, context);
+            if (selectedAttachments.length > 0 && this.media) {
+                const media = this.media;
+                const attachmentsForTurn = selectedAttachments;
+                const baseText = effectiveText;
+                outcome = await this.conversations.handleMessage(message, context, {
+                    contextBuilder: async ({ binding, sessionId }) => {
+                        const built = await media.buildTurnContext({
+                            baseText,
+                            attachments: attachmentsForTurn,
+                            binding,
+                            sessionId,
+                            ownerUserId: row.ownerUserId,
+                        });
+                        if (!built.ok) return { ok: false, code: built.code };
+                        return {
+                            ok: true,
+                            messageText: built.message,
+                            contextFiles: built.contextFiles,
+                        };
+                    },
+                });
+            } else {
+                outcome = await this.conversations.handleMessage(message, context);
+            }
         } catch {
             outcome = {
                 status: "blocked",
@@ -644,6 +981,47 @@ export class ConversationPipeline {
                 },
                 agentCalled: false,
             };
+        }
+        if (outcome.status === "completed" && selectedAttachments.length > 0 && this.media) {
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            if (binding) {
+                this.media.recordContext({
+                    botId: row.botId,
+                    chatId: row.chatId,
+                    attachmentRefs: selectedAttachments.map((entry) => entry.attachmentRef),
+                    binding,
+                });
+            }
+        }
+        if (outcome.status === "blocked" && row.chatType === "GROUP" && outcome.blocker.code === "group_source_not_cleared") {
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            await this.persistPluginReply(
+                row,
+                binding,
+                "This result is withheld pending review in Enconvo.",
+                "group_source_not_cleared",
+                "notice",
+            );
+            return;
+        }
+        if (outcome.status === "blocked" && outcome.blocker.code.startsWith("attachment_")) {
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            const messageText =
+                outcome.blocker.code === "attachment_expired"
+                    ? "That attachment has expired. Please resend it."
+                    : "That attachment could not be prepared securely. Please resend it.";
+            await this.persistPluginReply(row, binding, messageText, outcome.blocker.code);
+            return;
+        }
+        if (outcome.status === "blocked" && outcome.blocker.code === "context_staging_unavailable") {
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            await this.persistPluginReply(
+                row,
+                binding,
+                "The attachment could not be staged securely for the Agent. Please resend it.",
+                "context_staging_unavailable",
+            );
+            return;
         }
         await this.applyOutcome(row, outcome, null);
     }
@@ -676,6 +1054,7 @@ export class ConversationPipeline {
         return {
             botId: row.botId,
             chatId: row.chatId,
+            chatType: row.chatType === "GROUP" ? "GROUP" : "PRIVATE",
             messageId: row.messageId,
             ownerUserId: row.ownerUserId,
             ownerChatId: row.ownerChatId,
@@ -692,14 +1071,16 @@ export class ConversationPipeline {
         routing: ResultRouting,
         text: string,
         now: number,
+        media: OutboxMediaInput[] = [],
     ): boolean {
         const chunks = splitUnicodeText(text, 2000);
-        if (chunks.length === 0) {
+        if (chunks.length === 0 && media.length === 0) {
             this.store.finishInbox(row.seq, "delivered", null, now);
             return true;
         }
         try {
-            this.store.saveResultAndMarkReady(row.seq, routing, chunks, now);
+            if (media.length > 0) this.store.saveResultWithMedia(row.seq, routing, chunks, media, now);
+            else this.store.saveResultAndMarkReady(row.seq, routing, chunks, now);
             return true;
         } catch {
             this.store.finishInbox(row.seq, "failed", "result_persist_failed", this.now());
@@ -798,12 +1179,65 @@ export class ConversationPipeline {
         });
     }
 
+    private async processAttachmentChoiceReply(
+        row: StoredInboundMessage,
+        pending: StoredPendingQuestion,
+        auth: AuthorizationSnapshot,
+    ): Promise<void> {
+        if (!this.media) return;
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (!binding) {
+            this.store.finishInbox(row.seq, "blocked", "binding_missing", this.now());
+            return;
+        }
+        const candidates: StoredAttachment[] = [];
+        for (const option of pending.options) {
+            const attachment = this.media.getScopedByRef(option.value, binding);
+            if (attachment) candidates.push(attachment);
+        }
+        const resolution = this.media.resolvePendingSelection({ replyText: row.text ?? "", candidates });
+        if (!resolution.selected) {
+            await this.persistPluginReply(
+                row,
+                binding,
+                "Please tell me which attachment version you mean, for example version 1 or version 2.",
+            );
+            return;
+        }
+        const selected = resolution.selected;
+        const now = this.now();
+        this.media.recordContext({
+            botId: row.botId,
+            chatId: row.chatId,
+            attachmentRefs: [selected.attachmentRef],
+            binding,
+        });
+        this.store.clearPendingQuestions(row.botId, row.chatId, now, "resolved");
+        this.store.finishAwaitingOrigin(pending.originSeq, now);
+        if (resolution.remainingText.trim().length === 0) {
+            await this.persistPluginReply(
+                row,
+                binding,
+                "What would you like me to do with the selected attachment?",
+            );
+            return;
+        }
+        await this.processFreshTurn(row, auth, {
+            text: resolution.remainingText,
+            attachments: [selected],
+        });
+    }
+
     private async processPendingReply(
         row: StoredInboundMessage,
         pending: StoredPendingQuestion,
         auth: AuthorizationSnapshot,
     ): Promise<void> {
         const text = row.text ?? "";
+        if (pending.kind === "attachment") {
+            await this.processAttachmentChoiceReply(row, pending, auth);
+            return;
+        }
         if (pending.status === "paused") {
             this.store.setChatPaused(row.botId, row.chatId, "continuation_paused", this.now());
             this.store.finishInbox(row.seq, "blocked", "continuation_paused", this.now());
@@ -940,6 +1374,20 @@ export class ConversationPipeline {
             row,
             pending,
         );
+        if (outcome.status === "blocked" && row.chatType === "GROUP" && outcome.blocker.code === "group_source_not_cleared") {
+            const now = this.now();
+            this.store.setChatPaused(row.botId, row.chatId, "group_source_not_cleared", now);
+            if (pending) this.store.updatePendingQuestion(pending.id, { status: "paused", updatedAt: now });
+            const binding = await this.conversations.getBinding(row.botId, row.chatId);
+            await this.persistPluginReply(
+                row,
+                binding,
+                "This result is withheld pending review in Enconvo.",
+                "group_source_not_cleared",
+                "notice",
+            );
+            return;
+        }
         await this.applyOutcome(row, outcome, pending);
     }
 
@@ -983,7 +1431,55 @@ export class ConversationPipeline {
                 if (resolvedOrigin !== row.seq) this.store.finishAwaitingOrigin(resolvedOrigin, now);
             }
             const routing = this.routingFromScope(row, outcome);
-            if (!this.persistReply(row, routing, outcome.answer, now)) return;
+            let answerText = outcome.answer;
+            const mediaItems: OutboxMediaInput[] = [];
+            if (outcome.attachments && outcome.attachments.length > 0 && this.media) {
+                const limits = this.media.limits();
+                const maxBytes = Math.max(limits.imageBytes, limits.documentBytes);
+                let rejected = false;
+                for (const entry of outcome.attachments) {
+                    try {
+                        if (!entry.dataBase64 || entry.dataBase64.length > Math.ceil(maxBytes / 3) * 4 + 8) {
+                            rejected = true;
+                            continue;
+                        }
+                        const bytes = new Uint8Array(Buffer.from(entry.dataBase64, "base64"));
+                        if (bytes.byteLength === 0) {
+                            rejected = true;
+                            continue;
+                        }
+                        const inspected = inspectMediaBytes(bytes, limits);
+                        if (!inspected.ok || bytes.byteLength > mediaLimitFor(inspected.kind, limits)) {
+                            rejected = true;
+                            this.log("warn", "outbound_media_rejected", { botId: row.botId, code: inspected.ok ? "too_large" : inspected.code });
+                            continue;
+                        }
+                        const stored = await this.media.storeOutboundMedia({
+                            kind: inspected.kind,
+                            mimeType: inspected.mimeType,
+                            fileName: entry.fileName ?? "",
+                            bytes,
+                        });
+                        mediaItems.push({
+                            kind: inspected.kind,
+                            mimeType: inspected.mimeType,
+                            fileName: stored.fileName,
+                            cipherFile: stored.cipherFile,
+                            sizeBytes: stored.sizeBytes,
+                            sha256: stored.sha256,
+                        });
+                    } catch {
+                        rejected = true;
+                    }
+                }
+                if (rejected) {
+                    answerText = `${answerText}\n\nOne or more requested attachments could not be delivered.`;
+                }
+            }
+            if (!this.persistReply(row, routing, answerText, now, mediaItems)) {
+                for (const item of mediaItems) this.media?.deleteCipherFile(item.cipherFile);
+                return;
+            }
             this.emit(outcome);
             this.log("info", "conversation_completed", { botId: row.botId });
             return;
@@ -1096,9 +1592,11 @@ export class ConversationPipeline {
         if (!auth.owner || auth.owner.userId !== row.ownerUserId || auth.owner.chatId !== row.ownerChatId) {
             return false;
         }
-        if (row.chatType !== "PRIVATE" || row.isBot) return false;
-        if (row.fromId !== row.ownerUserId || row.chatId !== row.ownerChatId) return false;
-        return true;
+        if (row.isBot) return false;
+        if (row.fromId !== row.ownerUserId) return false;
+        if (row.chatType === "PRIVATE") return row.chatId === row.ownerChatId;
+        if (row.chatType === "GROUP") return this.groupsMode === "simulated";
+        return false;
     }
 
     private matchesOutboundAuthorization(item: StoredOutboxItem, auth: AuthorizationSnapshot | null): boolean {
@@ -1106,6 +1604,7 @@ export class ConversationPipeline {
         if (!auth.owner || auth.owner.userId !== item.ownerUserId || auth.owner.chatId !== item.ownerChatId) {
             return false;
         }
+        if (item.chatType === "GROUP") return this.groupsMode === "simulated";
         if (item.chatId !== item.ownerChatId) return false;
         return true;
     }
@@ -1147,18 +1646,41 @@ export class ConversationPipeline {
     private async deliverItem(item: StoredOutboxItem): Promise<DeliveryStepResult> {
         if (this.store.isMaintenance(item.botId)) return "stop";
         const authorized = await this.authorizeDelivery(item);
-        if (!authorized.ok) return this.withholdItem(item, authorized.code);
+        if (!authorized.ok) {
+            const result = this.withholdItem(item, authorized.code);
+            await this.maybeNotifyGroupWithhold(item, authorized.code);
+            return result;
+        }
         if (this.store.isMaintenance(item.botId)) return "stop";
         if (!this.store.markChunkSending(item.id, item.botId, item.messageId, this.now())) return "stop";
         try {
-            const result = await this.sendMessage({
-                botId: item.botId,
-                token: authorized.token,
-                chatId: item.chatId,
-                text: item.text,
-                messageId: item.messageId,
-                chunkIndex: item.chunkIndex,
-            });
+            let result: unknown;
+            if (item.mediaKind) {
+                if (!this.media) throw new Error("media_transport_unavailable");
+                const bytes = await this.media.readCipherFile(item.mediaCipherFile);
+                if (!bytes) throw new Error("media_payload_missing");
+                const sender = item.mediaKind === "image" ? this.sendPhoto : this.sendFile;
+                if (!sender) throw new Error("media_transport_unavailable");
+                result = await sender({
+                    botId: item.botId,
+                    token: authorized.token,
+                    chatId: item.chatId,
+                    bytes,
+                    fileName: item.mediaFileName ?? (item.mediaKind === "image" ? "image.jpg" : "document.pdf"),
+                    mimeType: item.mediaMime ?? (item.mediaKind === "image" ? "image/jpeg" : "application/pdf"),
+                    messageId: item.messageId,
+                    chunkIndex: item.chunkIndex,
+                });
+            } else {
+                result = await this.sendMessage({
+                    botId: item.botId,
+                    token: authorized.token,
+                    chatId: item.chatId,
+                    text: item.text,
+                    messageId: item.messageId,
+                    chunkIndex: item.chunkIndex,
+                });
+            }
             const receiptId = extractReceiptId(result);
             const delivered = this.store.markChunkDelivered({
                 botId: item.botId,
@@ -1167,6 +1689,7 @@ export class ConversationPipeline {
                 receiptId,
                 now: this.now(),
             });
+            this.media?.deleteCipherFiles(delivered.clearedMediaFiles);
             if (delivered.complete) {
                 this.log("info", "reply_delivered", { botId: item.botId, items: item.chunkTotal });
             }
@@ -1230,6 +1753,48 @@ export class ConversationPipeline {
             });
             this.log("warn", "delivery_failed", { botId: item.botId, code: failure.code });
             return "stop";
+        }
+    }
+
+    private async maybeNotifyGroupWithhold(item: StoredOutboxItem, code: string): Promise<void> {
+        if (item.chatType !== "GROUP") return;
+        if (
+            !["group_source_not_cleared", "permissions_changed", "session_isolation_unproven", "session_changed"].includes(
+                code,
+            )
+        ) {
+            return;
+        }
+        const auth = await this.getAuthorization(item.botId);
+        if (!this.matchesOutboundAuthorization(item, auth)) return;
+        const token = await this.getToken(item.botId);
+        if (!token) return;
+        let binding: ConversationBinding | null = null;
+        try {
+            binding = await this.conversations.getBinding(item.botId, item.chatId);
+        } catch {
+            binding = null;
+        }
+        if (
+            !binding ||
+            binding.chatType !== "GROUP" ||
+            binding.revision !== item.bindingRevision ||
+            binding.generation !== item.bindingGeneration
+        ) {
+            return;
+        }
+        try {
+            await this.sendMessage({
+                botId: item.botId,
+                token,
+                chatId: item.chatId,
+                text: "This result is withheld pending review in Enconvo.",
+                messageId: `${item.messageId}:review-notice`,
+                chunkIndex: item.chunkIndex,
+            });
+            this.log("info", "withheld_notice_sent", { botId: item.botId });
+        } catch {
+            this.log("warn", "withheld_notice_failed", { botId: item.botId });
         }
     }
 

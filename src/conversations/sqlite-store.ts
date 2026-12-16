@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type {
     PendingFollowupInput,
     PendingQuestionInput,
+    StoredAttachment,
     StoredPendingFollowup,
     StoredPendingQuestion,
 } from "./types.ts";
@@ -27,7 +28,7 @@ export type InboxStatus =
 
 export type OutboxStatus = "pending" | "sending" | "delivered" | "failed" | "uncertain" | "withheld";
 
-export type OutboxItemKind = "answer" | "command";
+export type OutboxItemKind = "answer" | "command" | "notice";
 
 export interface DeliveryItemView {
     messageId: string;
@@ -42,6 +43,8 @@ export interface DeliveryItemView {
     updatedAt: number;
     inboxStatus: InboxStatus;
     itemKind: OutboxItemKind;
+    mediaKind: "image" | "document" | null;
+    sizeBytes: number | null;
 }
 
 export interface StoredInboundMessage {
@@ -82,12 +85,29 @@ export interface StoredOutboxItem {
     text: string;
     status: OutboxStatus;
     itemKind: OutboxItemKind;
+    chatType: "PRIVATE" | "GROUP";
+    mediaKind: "image" | "document" | null;
+    mediaMime: string | null;
+    mediaFileName: string | null;
+    mediaCipherFile: string | null;
+    mediaSize: number | null;
+    mediaSha256: string | null;
     attempts: number;
     nextAttemptAt: number;
     receiptId: string | null;
     errorCode: string | null;
     createdAt: number;
     updatedAt: number;
+}
+
+export interface EnqueueAttachmentInput {
+    attachmentRef: string;
+    sourceUrlCipher: string;
+    fileName: string;
+    retentionMs: number;
+    expiresAt: number;
+    bindingRevision: number;
+    bindingGeneration: number;
 }
 
 export interface EnqueueInboundInput {
@@ -118,6 +138,16 @@ export interface ResultRouting {
     bindingRevision: number;
     bindingGeneration: number;
     hostSessionId: string;
+    chatType?: "PRIVATE" | "GROUP";
+}
+
+export interface OutboxMediaInput {
+    kind: "image" | "document";
+    mimeType: string;
+    fileName: string;
+    cipherFile: string;
+    sizeBytes: number;
+    sha256: string;
 }
 
 export type ChatWork =
@@ -137,6 +167,32 @@ export interface ConversationSummary {
     held: number;
     maintenance: boolean;
     oldestPendingAt: number | null;
+    lastDeliveryAt?: number | null;
+    lastErrorCode?: string | null;
+    accounting?: ConversationAccounting;
+    media?: MediaSummary;
+}
+
+export interface ConversationAccounting {
+    accepted: number;
+    delivered: number;
+    pending: number;
+    failed: number;
+    uncertain: number;
+    balanced: boolean;
+}
+
+export interface MediaSummary {
+    secured: number;
+    pending: number;
+    rejected: number;
+    expired: number;
+    retentionMs: number;
+}
+
+export interface PurgeExpiredResult {
+    expired: number;
+    cipherFiles: string[];
 }
 
 export interface ReconciliationResult {
@@ -194,6 +250,13 @@ CREATE TABLE IF NOT EXISTS outbox (
     text TEXT NOT NULL,
     status TEXT NOT NULL,
     item_kind TEXT NOT NULL DEFAULT 'answer',
+    chat_type TEXT NOT NULL DEFAULT 'PRIVATE',
+    media_kind TEXT,
+    media_mime TEXT,
+    media_file_name TEXT,
+    media_cipher_file TEXT,
+    media_size INTEGER,
+    media_sha256 TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     receipt_id TEXT,
@@ -257,6 +320,51 @@ CREATE TABLE IF NOT EXISTS chat_state (
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bot_id, chat_id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attachment_ref TEXT NOT NULL UNIQUE,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    chat_type TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    source_url_cipher TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    mime_type TEXT,
+    media_kind TEXT,
+    size_bytes INTEGER,
+    width INTEGER,
+    height INTEGER,
+    page_count INTEGER,
+    sha256 TEXT,
+    cipher_file TEXT,
+    extract_cipher TEXT,
+    retention_ms INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    secured_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    binding_revision INTEGER NOT NULL DEFAULT 0,
+    binding_generation INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS attachments_message ON attachments(bot_id, message_id, id);
+CREATE INDEX IF NOT EXISTS attachments_state ON attachments(state, expires_at, id);
+CREATE TABLE IF NOT EXISTS media_settings (
+    bot_id TEXT PRIMARY KEY,
+    retention_ms INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_media_context (
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    attachment_refs_json TEXT NOT NULL,
+    binding_revision INTEGER NOT NULL,
+    binding_generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, chat_id)
+);
 `;
 
 export class SqliteConversationStore {
@@ -292,6 +400,18 @@ export class SqliteConversationStore {
         if (!outboxColumns.some((column) => column.name === "item_kind")) {
             db.exec("ALTER TABLE outbox ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'answer'");
         }
+        const addOutboxColumn = (name: string, definition: string): void => {
+            if (!outboxColumns.some((column) => column.name === name)) {
+                db.exec(`ALTER TABLE outbox ADD COLUMN ${name} ${definition}`);
+            }
+        };
+        addOutboxColumn("chat_type", "TEXT NOT NULL DEFAULT 'PRIVATE'");
+        addOutboxColumn("media_kind", "TEXT");
+        addOutboxColumn("media_mime", "TEXT");
+        addOutboxColumn("media_file_name", "TEXT");
+        addOutboxColumn("media_cipher_file", "TEXT");
+        addOutboxColumn("media_size", "INTEGER");
+        addOutboxColumn("media_sha256", "TEXT");
         this.database = db;
         return db;
     }
@@ -317,37 +437,72 @@ export class SqliteConversationStore {
         }
     }
 
-    enqueueInbound(input: EnqueueInboundInput): { accepted: boolean; seq: number | null } {
-        const result = this.db
-            .prepare(
-                `INSERT OR IGNORE INTO inbox (
-                    bot_id, message_id, chat_id, chat_type, from_id, from_display_name,
-                    is_bot, event_name, event_date, text, owner_user_id, owner_chat_id,
-                    status, outcome_code, command, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', NULL, ?, ?, ?)`,
-            )
-            .run(
-                input.botId,
-                input.messageId,
-                input.chatId,
-                input.chatType,
-                input.fromId,
-                input.fromDisplayName,
-                input.isBot ? 1 : 0,
-                input.eventName,
-                input.eventDate,
-                input.text,
-                input.ownerUserId,
-                input.ownerChatId,
-                input.command ?? null,
-                input.now,
-                input.now,
+    enqueueInbound(
+        input: EnqueueInboundInput,
+        attachments: EnqueueAttachmentInput[] = [],
+    ): { accepted: boolean; seq: number | null } {
+        return this.transaction(() => {
+            const result = this.db
+                .prepare(
+                    `INSERT OR IGNORE INTO inbox (
+                        bot_id, message_id, chat_id, chat_type, from_id, from_display_name,
+                        is_bot, event_name, event_date, text, owner_user_id, owner_chat_id,
+                        status, outcome_code, command, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', NULL, ?, ?, ?)`,
+                )
+                .run(
+                    input.botId,
+                    input.messageId,
+                    input.chatId,
+                    input.chatType,
+                    input.fromId,
+                    input.fromDisplayName,
+                    input.isBot ? 1 : 0,
+                    input.eventName,
+                    input.eventDate,
+                    input.text,
+                    input.ownerUserId,
+                    input.ownerChatId,
+                    input.command ?? null,
+                    input.now,
+                    input.now,
+                );
+            if (Number(result.changes) !== 1) {
+                const row = this.db
+                    .prepare("SELECT seq FROM inbox WHERE bot_id = ? AND message_id = ?")
+                    .get(input.botId, input.messageId) as { seq: number } | undefined;
+                return { accepted: false, seq: row ? Number(row.seq) : null };
+            }
+            const seq = Number(result.lastInsertRowid);
+            const insertAttachment = this.db.prepare(
+                `INSERT INTO attachments (
+                    attachment_ref, bot_id, chat_id, chat_type, message_id, event_kind,
+                    source_url_cipher, file_name, state, error_code, mime_type, media_kind,
+                    size_bytes, width, height, page_count, sha256, cipher_file, extract_cipher,
+                    retention_ms, received_at, expires_at, secured_at, updated_at,
+                    binding_revision, binding_generation
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?)`,
             );
-        if (Number(result.changes) === 1) return { accepted: true, seq: Number(result.lastInsertRowid) };
-        const row = this.db
-            .prepare("SELECT seq FROM inbox WHERE bot_id = ? AND message_id = ?")
-            .get(input.botId, input.messageId) as { seq: number } | undefined;
-        return { accepted: false, seq: row ? Number(row.seq) : null };
+            for (const attachment of attachments) {
+                insertAttachment.run(
+                    attachment.attachmentRef,
+                    input.botId,
+                    input.chatId,
+                    input.chatType,
+                    input.messageId,
+                    input.eventName,
+                    attachment.sourceUrlCipher,
+                    attachment.fileName,
+                    attachment.retentionMs,
+                    input.now,
+                    attachment.expiresAt,
+                    input.now,
+                    attachment.bindingRevision,
+                    attachment.bindingGeneration,
+                );
+            }
+            return { accepted: true, seq };
+        });
     }
 
     getInbox(seq: number): StoredInboundMessage | null {
@@ -391,6 +546,160 @@ export class SqliteConversationStore {
         this.saveQueuedReply(seq, routing, chunks, now, "answer");
     }
 
+    saveResultWithMedia(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        media: OutboxMediaInput[],
+        now: number,
+    ): void {
+        this.saveReplyWithStatus(seq, routing, chunks, now, "answer", "result_ready", media);
+    }
+
+    savePluginReply(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        now: number,
+        blockCode: string | null = null,
+        itemKind: OutboxItemKind = "command",
+    ): void {
+        this.transaction(() => {
+            const row = this.db.prepare("SELECT status FROM inbox WHERE seq = ?").get(seq) as { status: string } | undefined;
+            if (!row || row.status !== "running") throw new Error("inbox_not_running");
+            const insert = this.db.prepare(
+                `INSERT INTO outbox (
+                    bot_id, chat_id, chat_type, message_id, owner_user_id, owner_chat_id, project_id,
+                    agent_key, binding_revision, binding_generation, host_session_id,
+                    chunk_index, chunk_total, text, status, item_kind, attempts, next_attempt_at,
+                    receipt_id, error_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, NULL, ?, ?, ?)`,
+            );
+            const chatType = routing.chatType ?? "PRIVATE";
+            for (let index = 0; index < chunks.length; index += 1) {
+                insert.run(
+                    routing.botId,
+                    routing.chatId,
+                    chatType,
+                    routing.messageId,
+                    routing.ownerUserId,
+                    routing.ownerChatId,
+                    routing.projectId,
+                    routing.agentKey,
+                    routing.bindingRevision,
+                    routing.bindingGeneration,
+                    routing.hostSessionId,
+                    index,
+                    chunks.length,
+                    chunks[index]!,
+                    itemKind,
+                    blockCode,
+                    now,
+                    now,
+                );
+            }
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = ?, outcome_code = ?, text = NULL, updated_at = ? WHERE seq = ? AND status = 'running'",
+                )
+                .run(blockCode ? "blocked" : "result_ready", blockCode, now, seq);
+        });
+    }
+
+    savePluginPrompt(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        now: number,
+    ): void {
+        this.transaction(() => {
+            const row = this.db.prepare("SELECT status FROM inbox WHERE seq = ?").get(seq) as { status: string } | undefined;
+            if (!row || row.status !== "running") throw new Error("inbox_not_running");
+            const insert = this.db.prepare(
+                `INSERT INTO outbox (
+                    bot_id, chat_id, chat_type, message_id, owner_user_id, owner_chat_id, project_id,
+                    agent_key, binding_revision, binding_generation, host_session_id,
+                    chunk_index, chunk_total, text, status, item_kind, attempts, next_attempt_at,
+                    receipt_id, error_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'command', 0, 0, NULL, NULL, ?, ?)`,
+            );
+            const chatType = routing.chatType ?? "PRIVATE";
+            for (let index = 0; index < chunks.length; index += 1) {
+                insert.run(
+                    routing.botId,
+                    routing.chatId,
+                    chatType,
+                    routing.messageId,
+                    routing.ownerUserId,
+                    routing.ownerChatId,
+                    routing.projectId,
+                    routing.agentKey,
+                    routing.bindingRevision,
+                    routing.bindingGeneration,
+                    routing.hostSessionId,
+                    index,
+                    chunks.length,
+                    chunks[index]!,
+                    now,
+                    now,
+                );
+            }
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'awaiting_question', outcome_code = NULL, updated_at = ? WHERE seq = ? AND status = 'running'",
+                )
+                .run(now, seq);
+        });
+    }
+
+    saveOutcomeNotice(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        status: "blocked" | "failed",
+        outcomeCode: string,
+        now: number,
+    ): void {
+        this.transaction(() => {
+            const row = this.db.prepare("SELECT status FROM inbox WHERE seq = ?").get(seq) as { status: string } | undefined;
+            if (!row || row.status !== "running") throw new Error("inbox_not_running");
+            const insert = this.db.prepare(
+                `INSERT INTO outbox (
+                    bot_id, chat_id, chat_type, message_id, owner_user_id, owner_chat_id, project_id,
+                    agent_key, binding_revision, binding_generation, host_session_id,
+                    chunk_index, chunk_total, text, status, item_kind, attempts, next_attempt_at,
+                    receipt_id, error_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'answer', 0, 0, NULL, NULL, ?, ?)`,
+            );
+            const chatType = routing.chatType ?? "PRIVATE";
+            for (let index = 0; index < chunks.length; index += 1) {
+                insert.run(
+                    routing.botId,
+                    routing.chatId,
+                    chatType,
+                    routing.messageId,
+                    routing.ownerUserId,
+                    routing.ownerChatId,
+                    routing.projectId,
+                    routing.agentKey,
+                    routing.bindingRevision,
+                    routing.bindingGeneration,
+                    routing.hostSessionId,
+                    index,
+                    chunks.length,
+                    chunks[index]!,
+                    now,
+                    now,
+                );
+            }
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = ?, outcome_code = ?, text = NULL, updated_at = ? WHERE seq = ? AND status = 'running'",
+                )
+                .run(status, outcomeCode, now, seq);
+        });
+    }
+
     saveQuestionPrompt(
         seq: number,
         routing: ResultRouting,
@@ -427,6 +736,7 @@ export class SqliteConversationStore {
         now: number,
         itemKind: OutboxItemKind,
         targetStatus: "result_ready" | "awaiting_question" | "awaiting_approval",
+        media: OutboxMediaInput[] = [],
     ): void {
         this.transaction(() => {
             const result = this.db
@@ -437,16 +747,20 @@ export class SqliteConversationStore {
             if (Number(result.changes) !== 1) throw new Error("inbox_not_running");
             const insert = this.db.prepare(
                 `INSERT INTO outbox (
-                    bot_id, chat_id, message_id, owner_user_id, owner_chat_id, project_id,
+                    bot_id, chat_id, chat_type, message_id, owner_user_id, owner_chat_id, project_id,
                     agent_key, binding_revision, binding_generation, host_session_id,
-                    chunk_index, chunk_total, text, status, item_kind, attempts, next_attempt_at,
-                    receipt_id, error_code, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, NULL, NULL, ?, ?)`,
+                    chunk_index, chunk_total, text, status, item_kind, media_kind, media_mime,
+                    media_file_name, media_cipher_file, media_size, media_sha256,
+                    attempts, next_attempt_at, receipt_id, error_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?)`,
             );
+            const total = chunks.length + media.length;
+            const chatType = routing.chatType ?? "PRIVATE";
             for (let index = 0; index < chunks.length; index += 1) {
                 insert.run(
                     routing.botId,
                     routing.chatId,
+                    chatType,
                     routing.messageId,
                     routing.ownerUserId,
                     routing.ownerChatId,
@@ -456,9 +770,43 @@ export class SqliteConversationStore {
                     routing.bindingGeneration,
                     routing.hostSessionId,
                     index,
-                    chunks.length,
+                    total,
                     chunks[index]!,
                     itemKind,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    now,
+                    now,
+                );
+            }
+            for (let index = 0; index < media.length; index += 1) {
+                const entry = media[index]!;
+                insert.run(
+                    routing.botId,
+                    routing.chatId,
+                    chatType,
+                    routing.messageId,
+                    routing.ownerUserId,
+                    routing.ownerChatId,
+                    routing.projectId,
+                    routing.agentKey,
+                    routing.bindingRevision,
+                    routing.bindingGeneration,
+                    routing.hostSessionId,
+                    chunks.length + index,
+                    total,
+                    "",
+                    itemKind,
+                    entry.kind,
+                    entry.mimeType,
+                    entry.fileName,
+                    entry.cipherFile,
+                    entry.sizeBytes,
+                    entry.sha256,
                     now,
                     now,
                 );
@@ -504,7 +852,7 @@ export class SqliteConversationStore {
         chunkIndex: number;
         receiptId: string | null;
         now: number;
-    }): { complete: boolean } {
+    }): { complete: boolean; clearedMediaFiles: string[] } {
         return this.transaction(() => {
             const result = this.db
                 .prepare(
@@ -516,8 +864,26 @@ export class SqliteConversationStore {
                 .prepare("SELECT COUNT(*) AS count FROM outbox WHERE bot_id = ? AND message_id = ? AND status != 'delivered'")
                 .get(input.botId, input.messageId) as { count: number | bigint };
             this.recalculateInboxForMessage(input.botId, input.messageId, input.now);
-            return { complete: Number(remaining.count) === 0 };
+            const complete = Number(remaining.count) === 0;
+            const clearedMediaFiles = complete ? this.clearDeliveredMediaFiles(input.botId, input.messageId) : [];
+            return { complete, clearedMediaFiles };
         });
+    }
+
+    private clearDeliveredMediaFiles(botId: string, messageId: string): string[] {
+        const rows = this.db
+            .prepare(
+                "SELECT media_cipher_file FROM outbox WHERE bot_id = ? AND message_id = ? AND media_cipher_file IS NOT NULL",
+            )
+            .all(botId, messageId) as Array<{ media_cipher_file: string }>;
+        if (rows.length > 0) {
+            this.db
+                .prepare(
+                    "UPDATE outbox SET media_cipher_file = NULL WHERE bot_id = ? AND message_id = ? AND media_cipher_file IS NOT NULL",
+                )
+                .run(botId, messageId);
+        }
+        return rows.map((row) => row.media_cipher_file);
     }
 
     confirmChunkDelivered(input: {
@@ -526,7 +892,7 @@ export class SqliteConversationStore {
         chunkIndex: number;
         receiptId: string | null;
         now: number;
-    }): ReconciliationResult {
+    }): ReconciliationResult & { clearedMediaFiles?: string[] } {
         return this.transaction(() => {
             const row = this.db
                 .prepare(
@@ -547,8 +913,13 @@ export class SqliteConversationStore {
                 )
                 .run(input.receiptId, input.now, item.id);
             this.recalculateInboxForMessage(input.botId, input.messageId, input.now);
+            const remaining = this.db
+                .prepare("SELECT COUNT(*) AS count FROM outbox WHERE bot_id = ? AND message_id = ? AND status != 'delivered'")
+                .get(input.botId, input.messageId) as { count: number | bigint };
+            const clearedMediaFiles =
+                Number(remaining.count) === 0 ? this.clearDeliveredMediaFiles(input.botId, input.messageId) : [];
             const updated = this.getOutboxItem(input.botId, input.messageId, input.chunkIndex);
-            return { found: true, changed: true, status: "delivered", item: updated };
+            return { found: true, changed: true, status: "delivered", item: updated, clearedMediaFiles };
         });
     }
 
@@ -607,9 +978,17 @@ export class SqliteConversationStore {
             this.db
                 .prepare("UPDATE outbox SET text = '', updated_at = ? WHERE bot_id = ? AND message_id = ?")
                 .run(now, botId, messageId);
-            if (inbox.status === "held" || inbox.status === "awaiting_question" || inbox.status === "awaiting_approval") {
+            if (
+                inbox.status === "held" ||
+                inbox.status === "awaiting_question" ||
+                inbox.status === "awaiting_approval"
+            ) {
                 this.db
                     .prepare("UPDATE inbox SET updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = ?")
+                    .run(now, botId, messageId, inbox.status);
+            } else if (inbox.status === "blocked" || inbox.status === "failed") {
+                this.db
+                    .prepare("UPDATE inbox SET text = NULL, updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = ?")
                     .run(now, botId, messageId, inbox.status);
             } else {
                 this.db
@@ -687,7 +1066,9 @@ export class SqliteConversationStore {
             createdAt: Number(row.created_at),
             updatedAt: Number(row.updated_at),
             inboxStatus: String(row.inbox_status ?? "unknown") as InboxStatus,
-            itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : "answer") as OutboxItemKind,
+            itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : String(row.item_kind ?? "answer") === "notice" ? "notice" : "answer") as OutboxItemKind,
+            mediaKind: row.media_kind === "image" || row.media_kind === "document" ? row.media_kind : null,
+            sizeBytes: row.media_size === null || row.media_size === undefined ? null : Number(row.media_size),
         }));
     }
 
@@ -1167,13 +1548,308 @@ export class SqliteConversationStore {
         });
     }
 
+    listAttachmentDownloadJobs(limit = 1): StoredAttachment[] {
+        if (!this.exists()) return [];
+        const rows = this.db
+            .prepare("SELECT * FROM attachments WHERE state = 'pending' ORDER BY id ASC LIMIT ?")
+            .all(Math.max(1, Math.min(limit, 16))) as Array<Record<string, any>>;
+        return rows.map(mapAttachment);
+    }
+
+    claimAttachmentDownload(id: number, now: number): StoredAttachment | null {
+        return this.transaction(() => {
+            const result = this.db
+                .prepare("UPDATE attachments SET state = 'downloading', updated_at = ? WHERE id = ? AND state = 'pending'")
+                .run(now, id);
+            if (Number(result.changes) !== 1) return null;
+            const row = this.db.prepare("SELECT * FROM attachments WHERE id = ?").get(id) as Record<string, any> | undefined;
+            return row ? mapAttachment(row) : null;
+        });
+    }
+
+    resetDownloadingAttachments(now: number): void {
+        if (!this.exists()) return;
+        this.db
+            .prepare("UPDATE attachments SET state = 'pending', updated_at = ? WHERE state = 'downloading'")
+            .run(now);
+    }
+
+    markAttachmentSecured(
+        attachmentRef: string,
+        input: {
+            mediaKind: "image" | "document";
+            mimeType: string;
+            fileName: string;
+            sizeBytes: number;
+            width: number | null;
+            height: number | null;
+            pageCount: number | null;
+            sha256: string;
+            cipherFile: string;
+        },
+        now: number,
+    ): StoredAttachment | null {
+        return this.transaction(() => {
+            const result = this.db
+                .prepare(
+                    `UPDATE attachments SET state = 'secured', error_code = NULL, media_kind = ?, mime_type = ?,
+                        file_name = ?, size_bytes = ?, width = ?, height = ?, page_count = ?, sha256 = ?,
+                        cipher_file = ?, secured_at = ?, updated_at = ?
+                     WHERE attachment_ref = ? AND state = 'downloading'`,
+                )
+                .run(
+                    input.mediaKind,
+                    input.mimeType,
+                    input.fileName,
+                    input.sizeBytes,
+                    input.width,
+                    input.height,
+                    input.pageCount,
+                    input.sha256,
+                    input.cipherFile,
+                    now,
+                    now,
+                    attachmentRef,
+                );
+            if (Number(result.changes) !== 1) return null;
+            const row = this.db
+                .prepare("SELECT * FROM attachments WHERE attachment_ref = ?")
+                .get(attachmentRef) as Record<string, any> | undefined;
+            return row ? mapAttachment(row) : null;
+        });
+    }
+
+    markAttachmentRejected(attachmentRef: string, errorCode: string, now: number): void {
+        this.db
+            .prepare(
+                "UPDATE attachments SET state = 'rejected', error_code = ?, updated_at = ? WHERE attachment_ref = ? AND state IN ('pending', 'downloading', 'secured')",
+            )
+            .run(errorCode.slice(0, 80), now, attachmentRef);
+    }
+
+    saveAttachmentExtract(attachmentRef: string, extractCipher: string, now: number): void {
+        this.db
+            .prepare(
+                "UPDATE attachments SET extract_cipher = ?, updated_at = ? WHERE attachment_ref = ? AND state = 'secured'",
+            )
+            .run(extractCipher, now, attachmentRef);
+    }
+
+    getAttachmentsForMessage(botId: string, messageId: string): StoredAttachment[] {
+        if (!this.exists()) return [];
+        const rows = this.db
+            .prepare("SELECT * FROM attachments WHERE bot_id = ? AND message_id = ? ORDER BY id ASC")
+            .all(botId, messageId) as Array<Record<string, any>>;
+        return rows.map(mapAttachment);
+    }
+
+    getAttachmentByRef(attachmentRef: string): StoredAttachment | null {
+        if (!this.exists()) return null;
+        const row = this.db
+            .prepare("SELECT * FROM attachments WHERE attachment_ref = ?")
+            .get(attachmentRef) as Record<string, any> | undefined;
+        return row ? mapAttachment(row) : null;
+    }
+
+    getScopedAttachments(
+        botId: string,
+        chatId: string,
+        bindingRevision: number,
+        bindingGeneration: number,
+        now: number,
+        limit = 20,
+    ): StoredAttachment[] {
+        if (!this.exists()) return [];
+        const rows = this.db
+            .prepare(
+                `SELECT * FROM attachments
+                 WHERE bot_id = ? AND chat_id = ? AND state = 'secured'
+                   AND binding_revision = ? AND binding_generation = ? AND expires_at > ?
+                 ORDER BY id ASC LIMIT ?`,
+            )
+            .all(botId, chatId, bindingRevision, bindingGeneration, now, Math.max(1, Math.min(limit, 50))) as Array<
+            Record<string, any>
+        >;
+        return rows.map(mapAttachment);
+    }
+
+    purgeExpiredAttachments(now: number): PurgeExpiredResult {
+        if (!this.exists()) return { expired: 0, cipherFiles: [] };
+        return this.transaction(() => {
+            const rows = this.db
+                .prepare(
+                    "SELECT attachment_ref, cipher_file FROM attachments WHERE expires_at <= ? AND state != 'expired'",
+                )
+                .all(now) as Array<{ attachment_ref: string; cipher_file: string | null }>;
+            if (rows.length === 0) return { expired: 0, cipherFiles: [] };
+            this.db
+                .prepare(
+                    `UPDATE attachments SET state = 'expired', error_code = 'attachment_expired',
+                        cipher_file = NULL, extract_cipher = NULL, updated_at = ?
+                     WHERE expires_at <= ? AND state != 'expired'`,
+                )
+                .run(now, now);
+            return {
+                expired: rows.length,
+                cipherFiles: rows
+                    .map((row) => row.cipher_file)
+                    .filter((entry): entry is string => typeof entry === "string" && entry.length > 0),
+            };
+        });
+    }
+
+    nextAttachmentExpiry(now: number): number | null {
+        if (!this.exists()) return null;
+        const row = this.db
+            .prepare("SELECT MIN(expires_at) AS next FROM attachments WHERE expires_at > ? AND state != 'expired'")
+            .get(now) as { next: number | bigint | null } | undefined;
+        if (!row || row.next === null || row.next === undefined) return null;
+        return Number(row.next);
+    }
+
+    hasPendingDownloadAttachments(botId: string, messageId: string): boolean {
+        if (!this.exists()) return false;
+        const row = this.db
+            .prepare(
+                "SELECT COUNT(*) AS count FROM attachments WHERE bot_id = ? AND message_id = ? AND state IN ('pending', 'downloading')",
+            )
+            .get(botId, messageId) as { count: number | bigint };
+        return Number(row.count) > 0;
+    }
+
+    invalidateConversationAttachments(botId: string, chatId: string, now: number): PurgeExpiredResult {
+        if (!this.exists()) return { expired: 0, cipherFiles: [] };
+        return this.transaction(() => {
+            const rows = this.db
+                .prepare(
+                    "SELECT cipher_file FROM attachments WHERE bot_id = ? AND chat_id = ? AND state != 'expired'",
+                )
+                .all(botId, chatId) as Array<{ cipher_file: string | null }>;
+            if (rows.length > 0) {
+                this.db
+                    .prepare(
+                        `UPDATE attachments SET state = 'expired', error_code = 'attachment_scope_invalidated',
+                            cipher_file = NULL, extract_cipher = NULL, updated_at = ?
+                         WHERE bot_id = ? AND chat_id = ? AND state != 'expired'`,
+                    )
+                    .run(now, botId, chatId);
+            }
+            this.db
+                .prepare("DELETE FROM chat_media_context WHERE bot_id = ? AND chat_id = ?")
+                .run(botId, chatId);
+            return {
+                expired: rows.length,
+                cipherFiles: rows
+                    .map((row) => row.cipher_file)
+                    .filter((entry): entry is string => typeof entry === "string" && entry.length > 0),
+            };
+        });
+    }
+
+    getRetentionMs(botId: string): number {
+        if (!this.exists() || !botId) return 7 * 24 * 60 * 60 * 1000;
+        const row = this.db.prepare("SELECT retention_ms FROM media_settings WHERE bot_id = ?").get(botId) as
+            | { retention_ms: number | bigint }
+            | undefined;
+        if (!row) return 7 * 24 * 60 * 60 * 1000;
+        return Number(row.retention_ms);
+    }
+
+    setRetentionMs(botId: string, retentionMs: number, now: number): void {
+        this.db
+            .prepare(
+                `INSERT INTO media_settings (bot_id, retention_ms, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(bot_id) DO UPDATE SET retention_ms = excluded.retention_ms, updated_at = excluded.updated_at`,
+            )
+            .run(botId, retentionMs, now);
+    }
+
+    mediaSummary(botId: string): MediaSummary {
+        const summary: MediaSummary = {
+            secured: 0,
+            pending: 0,
+            rejected: 0,
+            expired: 0,
+            retentionMs: this.getRetentionMs(botId),
+        };
+        if (!this.exists() || !botId) return summary;
+        const rows = this.db
+            .prepare("SELECT state, COUNT(*) AS count FROM attachments WHERE bot_id = ? GROUP BY state")
+            .all(botId) as Array<{ state: string; count: number | bigint }>;
+        for (const row of rows) {
+            const count = Number(row.count);
+            if (row.state === "pending" || row.state === "downloading") summary.pending += count;
+            else if (row.state === "secured") summary.secured += count;
+            else if (row.state === "rejected") summary.rejected += count;
+            else if (row.state === "expired") summary.expired += count;
+        }
+        return summary;
+    }
+
+    setChatMediaContext(
+        input: {
+            botId: string;
+            chatId: string;
+            attachmentRefs: string[];
+            bindingRevision: number;
+            bindingGeneration: number;
+            now: number;
+        },
+    ): void {
+        this.db
+            .prepare(
+                `INSERT INTO chat_media_context (
+                    bot_id, chat_id, attachment_refs_json, binding_revision, binding_generation, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(bot_id, chat_id) DO UPDATE SET
+                    attachment_refs_json = excluded.attachment_refs_json,
+                    binding_revision = excluded.binding_revision,
+                    binding_generation = excluded.binding_generation,
+                    updated_at = excluded.updated_at`,
+            )
+            .run(
+                input.botId,
+                input.chatId,
+                JSON.stringify(input.attachmentRefs.slice(0, 5)),
+                input.bindingRevision,
+                input.bindingGeneration,
+                input.now,
+            );
+    }
+
+    getChatMediaContext(botId: string, chatId: string): { attachmentRefs: string[]; bindingRevision: number; bindingGeneration: number } | null {
+        if (!this.exists()) return null;
+        const row = this.db
+            .prepare("SELECT * FROM chat_media_context WHERE bot_id = ? AND chat_id = ?")
+            .get(botId, chatId) as Record<string, any> | undefined;
+        if (!row) return null;
+        let refs: string[] = [];
+        try {
+            const parsed = JSON.parse(String(row.attachment_refs_json ?? "[]"));
+            if (Array.isArray(parsed)) refs = parsed.filter((entry): entry is string => typeof entry === "string");
+        } catch {
+            refs = [];
+        }
+        return {
+            attachmentRefs: refs,
+            bindingRevision: Number(row.binding_revision),
+            bindingGeneration: Number(row.binding_generation),
+        };
+    }
+
     listActiveChats(): Array<{ botId: string; chatId: string }> {
         if (!this.exists()) return [];
         const rows = this.db
             .prepare(
                 `SELECT DISTINCT bot_id, chat_id FROM inbox
-                 WHERE status NOT IN ('delivered', 'blocked', 'failed', 'held', 'delivery_uncertain', 'delivery_withheld')
-                   AND (command IS NULL OR status IN ('result_ready', 'delivering'))`,
+                 WHERE (status NOT IN ('delivered', 'blocked', 'failed', 'held', 'delivery_uncertain', 'delivery_withheld')
+                        AND (command IS NULL OR status IN ('result_ready', 'delivering')))
+                    OR EXISTS (
+                        SELECT 1 FROM outbox
+                        WHERE outbox.bot_id = inbox.bot_id
+                          AND outbox.message_id = inbox.message_id
+                          AND outbox.status IN ('pending', 'sending')
+                    )`,
             )
             .all() as Array<{ bot_id: string; chat_id: string }>;
         return rows.map((row) => ({ botId: row.bot_id, chatId: row.chat_id }));
@@ -1185,7 +1861,7 @@ export class SqliteConversationStore {
             .prepare(
                 `SELECT * FROM inbox
                  WHERE bot_id = ? AND chat_id = ?
-                   AND status IN ('accepted', 'result_ready', 'delivering', 'awaiting_question', 'awaiting_approval')
+                   AND status IN ('accepted', 'result_ready', 'delivering', 'awaiting_question', 'awaiting_approval', 'blocked', 'failed')
                  ORDER BY seq ASC`,
             )
             .all(botId, chatId) as Array<Record<string, any>>;
@@ -1195,6 +1871,7 @@ export class SqliteConversationStore {
             const inbox = mapInbox(row);
             if (inbox.status === "accepted") {
                 if (paused) continue;
+                if (this.hasPendingDownloadAttachments(botId, inbox.messageId)) continue;
                 return { kind: "process", seq: inbox.seq };
             }
             const outbox = this.getOutboxForMessage(botId, inbox.messageId);
@@ -1224,6 +1901,23 @@ export class SqliteConversationStore {
             held: 0,
             maintenance: botId ? this.isMaintenance(botId) : false,
             oldestPendingAt: null,
+            lastDeliveryAt: null,
+            lastErrorCode: null,
+            accounting: {
+                accepted: 0,
+                delivered: 0,
+                pending: 0,
+                failed: 0,
+                uncertain: 0,
+                balanced: true,
+            },
+            media: {
+                secured: 0,
+                pending: 0,
+                rejected: 0,
+                expired: 0,
+                retentionMs: this.getRetentionMs(botId),
+            },
         });
         if (!botId) return empty();
         if (!this.exists()) return empty();
@@ -1266,6 +1960,17 @@ export class SqliteConversationStore {
             (counts.get("awaiting_question") ?? 0) +
             (counts.get("awaiting_approval") ?? 0) +
             uncertain;
+        const failedAccounting = failed + blocked;
+        const pendingAccounting = Math.max(0, accepted - delivered - failedAccounting);
+        const media = this.mediaSummary(botId);
+        const lastDeliveryRow = this.db
+            .prepare("SELECT MAX(updated_at) AS last FROM inbox WHERE bot_id = ? AND status = 'delivered'")
+            .get(botId) as { last: number | bigint | null } | undefined;
+        const lastErrorRow = this.db
+            .prepare(
+                "SELECT outcome_code FROM inbox WHERE bot_id = ? AND outcome_code IS NOT NULL AND outcome_code != '' ORDER BY updated_at DESC, seq DESC LIMIT 1",
+            )
+            .get(botId) as { outcome_code: string } | undefined;
         return {
             accepted,
             pending,
@@ -1277,6 +1982,17 @@ export class SqliteConversationStore {
             held,
             maintenance: this.isMaintenance(botId),
             oldestPendingAt,
+            lastDeliveryAt: lastDeliveryRow?.last === null || lastDeliveryRow?.last === undefined ? null : Number(lastDeliveryRow.last),
+            lastErrorCode: lastErrorRow?.outcome_code ?? null,
+            accounting: {
+                accepted,
+                delivered,
+                pending: pendingAccounting,
+                failed: failedAccounting,
+                uncertain,
+                balanced: accepted === delivered + pendingAccounting + failedAccounting,
+            },
+            media,
         };
     }
 
@@ -1319,7 +2035,9 @@ function mapPendingQuestion(row: Record<string, any>): StoredPendingQuestion {
         hostSessionId: String(row.host_session_id),
         questionId: String(row.question_id),
         originSeq: Number(row.origin_seq),
-        kind: (String(row.kind) === "approval" || String(row.kind) === "overdue" ? String(row.kind) : "host") as StoredPendingQuestion["kind"],
+        kind: (String(row.kind) === "approval" || String(row.kind) === "overdue" || String(row.kind) === "attachment"
+            ? String(row.kind)
+            : "host") as StoredPendingQuestion["kind"],
         status: String(row.status) as StoredPendingQuestion["status"],
         title: String(row.title ?? ""),
         message: String(row.message ?? ""),
@@ -1371,12 +2089,52 @@ function mapOutbox(row: Record<string, any>): StoredOutboxItem {
         chunkTotal: Number(row.chunk_total),
         text: String(row.text ?? ""),
         status: String(row.status) as OutboxStatus,
-        itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : "answer") as OutboxItemKind,
+        itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : String(row.item_kind ?? "answer") === "notice" ? "notice" : "answer") as OutboxItemKind,
+        chatType: row.chat_type === "GROUP" ? "GROUP" : "PRIVATE",
+        mediaKind: row.media_kind === "image" || row.media_kind === "document" ? row.media_kind : null,
+        mediaMime: row.media_mime === null || row.media_mime === undefined ? null : String(row.media_mime),
+        mediaFileName: row.media_file_name === null || row.media_file_name === undefined ? null : String(row.media_file_name),
+        mediaCipherFile: row.media_cipher_file === null || row.media_cipher_file === undefined ? null : String(row.media_cipher_file),
+        mediaSize: row.media_size === null || row.media_size === undefined ? null : Number(row.media_size),
+        mediaSha256: row.media_sha256 === null || row.media_sha256 === undefined ? null : String(row.media_sha256),
         attempts: Number(row.attempts),
         nextAttemptAt: Number(row.next_attempt_at),
         receiptId: row.receipt_id === null || row.receipt_id === undefined ? null : String(row.receipt_id),
         errorCode: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
         createdAt: Number(row.created_at),
         updatedAt: Number(row.updated_at),
+    };
+}
+
+function mapAttachment(row: Record<string, any>): StoredAttachment {
+    const state = String(row.state);
+    return {
+        id: Number(row.id),
+        attachmentRef: String(row.attachment_ref),
+        botId: String(row.bot_id),
+        chatId: String(row.chat_id),
+        chatType: String(row.chat_type),
+        messageId: String(row.message_id),
+        eventKind: String(row.event_kind),
+        sourceUrlCipher: String(row.source_url_cipher),
+        fileName: String(row.file_name),
+        state: (state === "downloading" || state === "secured" || state === "rejected" || state === "expired" ? state : "pending") as StoredAttachment["state"],
+        errorCode: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+        mimeType: row.mime_type === null || row.mime_type === undefined ? null : String(row.mime_type),
+        mediaKind: row.media_kind === "image" || row.media_kind === "document" ? row.media_kind : null,
+        sizeBytes: row.size_bytes === null || row.size_bytes === undefined ? null : Number(row.size_bytes),
+        width: row.width === null || row.width === undefined ? null : Number(row.width),
+        height: row.height === null || row.height === undefined ? null : Number(row.height),
+        pageCount: row.page_count === null || row.page_count === undefined ? null : Number(row.page_count),
+        sha256: row.sha256 === null || row.sha256 === undefined ? null : String(row.sha256),
+        cipherFile: row.cipher_file === null || row.cipher_file === undefined ? null : String(row.cipher_file),
+        extractCipher: row.extract_cipher === null || row.extract_cipher === undefined ? null : String(row.extract_cipher),
+        retentionMs: Number(row.retention_ms),
+        receivedAt: Number(row.received_at),
+        expiresAt: Number(row.expires_at),
+        securedAt: row.secured_at === null || row.secured_at === undefined ? null : Number(row.secured_at),
+        updatedAt: Number(row.updated_at),
+        bindingRevision: Number(row.binding_revision),
+        bindingGeneration: Number(row.binding_generation),
     };
 }

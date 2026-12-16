@@ -41,6 +41,7 @@ export interface ZaloBotAppOptions {
      */
     expectedBotId?: string;
     preverifiedBot?: VerifiedBot;
+    allowGroups?: boolean;
     conversationStatus?: (
         botId: string | null,
     ) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
@@ -108,7 +109,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         }
 
         if (state.owner) {
-            if (message.chat.type !== "PRIVATE") {
+            if (message.chat.type !== "PRIVATE" && message.chat.type !== "GROUP") {
                 log("warn", "message_rejected", { reason: "non_private" });
                 return;
             }
@@ -116,8 +117,16 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 log("warn", "message_rejected", { reason: "bot_sender" });
                 return;
             }
-            if (message.from.id !== state.owner.userId || message.chat.id !== state.owner.chatId) {
+            if (message.from.id !== state.owner.userId) {
                 log("warn", "message_rejected", { reason: "not_owner" });
+                return;
+            }
+            if (message.chat.type === "PRIVATE" && message.chat.id !== state.owner.chatId) {
+                log("warn", "message_rejected", { reason: "not_owner" });
+                return;
+            }
+            if (message.chat.type === "GROUP" && options.allowGroups !== true) {
+                log("warn", "message_rejected", { reason: "non_private" });
                 return;
             }
             try {
@@ -799,6 +808,9 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
     if (!isRecord(from) || typeof from.id !== "string" || from.id.length === 0) return null;
     if (!isRecord(chat) || typeof chat.id !== "string" || chat.id.length === 0) return null;
     if (typeof message.message_id !== "string" || message.message_id.length === 0) return null;
+    const media = extractNormalizedMedia(eventName, message);
+    const mentions = extractNormalizedMentions(message);
+    const replyTo = extractNormalizedReply(message);
     return {
         eventName,
         messageId: message.message_id,
@@ -813,6 +825,54 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
             type: typeof chat.chat_type === "string" ? chat.chat_type : "",
         },
         text: typeof message.text === "string" ? message.text : null,
+        ...(media ? { media } : {}),
+        ...(mentions ? { mentions } : {}),
+        ...(replyTo ? { replyTo } : {}),
+    };
+}
+
+function extractNormalizedMedia(
+    eventName: string,
+    message: Record<string, any>,
+): NormalizedInboundMessage["media"] | undefined {
+    let kind: "image" | "file" | null = null;
+    let url: string | null = null;
+    if (typeof message.photo_url === "string" && message.photo_url.trim().length > 0) {
+        kind = eventName === "message.file.received" ? "file" : "image";
+        url = message.photo_url.trim();
+    } else if (typeof message.file_url === "string" && message.file_url.trim().length > 0) {
+        kind = "file";
+        url = message.file_url.trim();
+    }
+    if (!kind || !url) return undefined;
+    return {
+        kind,
+        url,
+        ...(typeof message.file_name === "string" && message.file_name.trim().length > 0
+            ? { fileName: message.file_name.trim() }
+            : {}),
+    };
+}
+
+function extractNormalizedMentions(message: Record<string, any>): NormalizedInboundMessage["mentions"] | undefined {
+    if (!Array.isArray(message.mentions)) return undefined;
+    const mentions: Array<{ id: string; isBot: boolean }> = [];
+    for (const entry of message.mentions.slice(0, 20)) {
+        if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) continue;
+        mentions.push({ id: entry.id, isBot: entry.is_bot === true });
+    }
+    return mentions.length > 0 ? mentions : undefined;
+}
+
+function extractNormalizedReply(message: Record<string, any>): NormalizedInboundMessage["replyTo"] | undefined {
+    const raw = message.reply_to_message ?? message.reply_to;
+    if (!isRecord(raw)) return undefined;
+    const from = raw.from;
+    if (!isRecord(from) || typeof from.id !== "string" || from.id.length === 0) return undefined;
+    return {
+        ...(typeof raw.message_id === "string" && raw.message_id.length > 0 ? { messageId: raw.message_id } : {}),
+        fromId: from.id,
+        isBot: from.is_bot === true,
     };
 }
 
@@ -933,6 +993,32 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
     if (raw.event_name === "message.text.received" && typeof message.text !== "string") return null;
     if (message.text !== undefined && typeof message.text !== "string") return null;
     if (typeof message.text === "string" && message.text.length > 200_000) return null;
+    if (message.photo_url !== undefined && (typeof message.photo_url !== "string" || message.photo_url.length > 4096)) return null;
+    if (message.file_url !== undefined && (typeof message.file_url !== "string" || message.file_url.length > 4096)) return null;
+    if (message.file_name !== undefined && (typeof message.file_name !== "string" || message.file_name.length > 512)) return null;
+    const hasMedia =
+        (typeof message.photo_url === "string" && message.photo_url.trim().length > 0) ||
+        (typeof message.file_url === "string" && message.file_url.trim().length > 0);
+    if ((raw.event_name === "message.image.received" || raw.event_name === "message.file.received") && !hasMedia) {
+        return null;
+    }
+    if (message.mentions !== undefined) {
+        if (!Array.isArray(message.mentions) || message.mentions.length > 20) return null;
+        for (const entry of message.mentions) {
+            if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.trim().length === 0 || typeof entry.is_bot !== "boolean") {
+                return null;
+            }
+        }
+    }
+    if (message.reply_to_message !== undefined) {
+        if (!isRecord(message.reply_to_message) || !isRecord(message.reply_to_message.from)) return null;
+        if (typeof message.reply_to_message.from.id !== "string" || typeof message.reply_to_message.from.is_bot !== "boolean") {
+            return null;
+        }
+    }
+    const media = extractNormalizedMedia(raw.event_name, message);
+    const mentions = extractNormalizedMentions(message);
+    const replyTo = extractNormalizedReply(message);
     return {
         eventName: raw.event_name,
         messageId: message.message_id,
@@ -944,5 +1030,8 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
         },
         chat: { id: chat.id, type: chat.chat_type },
         text: typeof message.text === "string" ? message.text : null,
+        ...(media ? { media } : {}),
+        ...(mentions ? { mentions } : {}),
+        ...(replyTo ? { replyTo } : {}),
     };
 }

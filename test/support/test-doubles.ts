@@ -20,6 +20,7 @@ import type {
 } from "../../src/pairing/index.ts";
 import type { ConversationOutcome } from "../../src/conversations/index.ts";
 import type { HostClient } from "../../src/compatibility/index.ts";
+import type { ZaloBotMediaOptions } from "../../src/conversations/media.ts";
 
 export type FakeBotAccount = {
     token: string;
@@ -31,7 +32,12 @@ export type FakeBotAccount = {
     webhookSecret?: string;
 };
 
-export type RecordedZaloCall = { method: string; token: string; body: any };
+export type RecordedZaloCall = {
+    method: string;
+    token: string;
+    body: any;
+    file?: { field: string; fileName: string; mimeType: string; bytes: Uint8Array };
+};
 
 export type FakeSendMessageOutcome = {
     dropResponse?: boolean;
@@ -49,6 +55,15 @@ export type FakeSendMessageBehavior = (input: {
     callIndex: number;
 }) => FakeSendMessageOutcome | undefined | Promise<FakeSendMessageOutcome | undefined>;
 
+export type FakeSendMediaBehavior = (input: {
+    method: "sendPhoto" | "sendFile";
+    token: string;
+    bot: FakeBotAccount;
+    body: any;
+    file: { field: string; fileName: string; mimeType: string; bytes: Uint8Array };
+    callIndex: number;
+}) => FakeSendMessageOutcome | undefined | Promise<FakeSendMessageOutcome | undefined>;
+
 /** Local Zalo Bot Platform HTTP double serving multiple token-scoped bots. */
 export class FakeMultiZalo {
     private server: http.Server | null = null;
@@ -58,7 +73,9 @@ export class FakeMultiZalo {
     updates = new Map<string, any[]>();
     getUpdatesErrors = new Map<string, string>();
     sendMessageBehavior: FakeSendMessageBehavior | null = null;
+    sendMediaBehavior: FakeSendMediaBehavior | null = null;
     setWebhookVerificationOk = true;
+    private multipartIndex = 0;
 
     addBot(account: FakeBotAccount): void {
         this.bots.set(account.token, {
@@ -76,8 +93,42 @@ export class FakeMultiZalo {
         this.server = http.createServer(async (req, res) => {
             const chunks: Buffer[] = [];
             for await (const chunk of req) chunks.push(Buffer.from(chunk));
-            const rawBody = Buffer.concat(chunks).toString("utf8");
-            const body = rawBody ? JSON.parse(rawBody) : {};
+            const rawBuffer = Buffer.concat(chunks);
+            const contentType = String(req.headers["content-type"] ?? "");
+            let body: any = {};
+            let file: { field: string; fileName: string; mimeType: string; bytes: Uint8Array } | undefined;
+            if (contentType.startsWith("multipart/form-data")) {
+                const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+                const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2] ?? "";
+                if (boundary) {
+                    const parts = rawBuffer.toString("latin1").split(`--${boundary}`);
+                    for (const part of parts) {
+                        const headerEnd = part.indexOf("\r\n\r\n");
+                        if (headerEnd < 0) continue;
+                        const headers = part.slice(0, headerEnd);
+                        const valueText = part.slice(headerEnd + 4).replace(/\r\n$/, "");
+                        const nameMatch = /name="([^"]+)"/.exec(headers);
+                        if (!nameMatch) continue;
+                        const filenameMatch = /filename="([^"]*)"/.exec(headers);
+                        if (filenameMatch) {
+                            const mimeMatch = /content-type:\s*([^\r\n]+)/i.exec(headers);
+                            const startInPart = headerEnd + 4;
+                            const bytes = new Uint8Array(Buffer.from(part.slice(startInPart).replace(/\r\n$/, ""), "latin1"));
+                            file = {
+                                field: nameMatch[1]!,
+                                fileName: filenameMatch[1]!,
+                                mimeType: mimeMatch?.[1]?.trim() ?? "application/octet-stream",
+                                bytes,
+                            };
+                        } else {
+                            body[nameMatch[1]!] = Buffer.from(valueText, "latin1").toString("utf8");
+                        }
+                    }
+                }
+            } else {
+                const rawBody = rawBuffer.toString("utf8");
+                body = rawBody ? JSON.parse(rawBody) : {};
+            }
             const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(req.url ?? "");
             if (!match) {
                 res.writeHead(404, { "content-type": "application/json" });
@@ -86,7 +137,7 @@ export class FakeMultiZalo {
             }
             const token = decodeURIComponent(match[1]!);
             const method = match[2]!;
-            this.calls.push({ method, token, body });
+            this.calls.push({ method, token, body, ...(file ? { file } : {}) });
             const send = (value: unknown) => {
                 if (res.destroyed || res.writableEnded) return;
                 res.writeHead(200, { "content-type": "application/json" });
@@ -167,6 +218,47 @@ export class FakeMultiZalo {
                 } else {
                     send({ ok: true, result: null });
                 }
+                return;
+            }
+            if (method === "sendPhoto" || method === "sendFile") {
+                const callIndex = this.multipartIndex;
+                this.multipartIndex += 1;
+                const outcome = this.sendMediaBehavior
+                    ? await this.sendMediaBehavior({
+                          method,
+                          token,
+                          bot,
+                          body,
+                          file: file ?? { field: method === "sendPhoto" ? "photo" : "file", fileName: "", mimeType: "", bytes: new Uint8Array() },
+                          callIndex,
+                      })
+                    : undefined;
+                if (outcome?.dropResponse) {
+                    res.destroy();
+                    return;
+                }
+                if (outcome?.invalidJson) {
+                    if (!res.destroyed && !res.writableEnded) {
+                        res.writeHead(200, { "content-type": "application/json" });
+                        res.end("not-json");
+                    }
+                    return;
+                }
+                if (outcome?.httpStatus) {
+                    if (!res.destroyed && !res.writableEnded) {
+                        res.writeHead(outcome.httpStatus, { "content-type": "application/json" });
+                        res.end(JSON.stringify(outcome.result ?? { ok: false, error: "http_error" }));
+                    }
+                    return;
+                }
+                if (outcome?.ok === false) {
+                    send({ ok: false, error: outcome.error ?? "rejected" });
+                    return;
+                }
+                send({
+                    ok: true,
+                    result: outcome?.result ?? { message_id: `zm-${method}-${callIndex}`, chat_id: body?.chat_id ?? null },
+                });
                 return;
             }
             if (method === "sendMessage") {
@@ -360,6 +452,8 @@ export async function startMultiHarness(options: {
     inboxPath?: string;
     now?: () => number;
     timeZone?: string;
+    groupsMode?: "disabled" | "simulated";
+    media?: ZaloBotMediaOptions;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -376,6 +470,8 @@ export async function startMultiHarness(options: {
         deliveryMaxAttempts: options.deliveryMaxAttempts,
         now: options.now,
         timeZone: options.timeZone,
+        groupsMode: options.groupsMode,
+        media: options.media,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
         logger: (entry) => logs.push(entry),
         onAuthorizedMessage: async (message, context) => {

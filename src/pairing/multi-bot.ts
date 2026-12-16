@@ -8,6 +8,7 @@ import {
 } from "../conversations/index.ts";
 import { ConversationPipeline } from "../conversations/pipeline.ts";
 import { SqliteConversationStore } from "../conversations/sqlite-store.ts";
+import type { ZaloBotMediaOptions } from "../conversations/media.ts";
 import { createZaloBotApp } from "./app.ts";
 import {
     LEGACY_LEASE_FILE,
@@ -54,6 +55,8 @@ export interface ZaloBotMultiRuntimeOptions {
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
     timeZone?: string;
+    groupsMode?: "disabled" | "simulated";
+    media?: ZaloBotMediaOptions;
 }
 
 type DiscoveredBots = {
@@ -98,6 +101,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
                   timeZone: options.timeZone,
+                  groupsMode: options.groupsMode === "simulated" ? "simulated" : "disabled",
               })
             : null;
         if (this.conversations) {
@@ -108,6 +112,14 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                 store,
                 conversations: this.conversations,
                 sendMessage: async (input) => this.zalo.sendMessage(input.token, input.chatId, input.text),
+                sendPhoto: async (input) =>
+                    this.zalo.sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                sendFile: async (input) =>
+                    this.zalo.sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                native: options.native,
+                dataDir: options.dataDir,
+                media: options.media,
+                groupsMode: options.groupsMode,
                 getAuthorization: (botId) => this.getBotAuthorization(botId),
                 getToken: (botId) => this.getBotToken(botId),
                 logger: this.logger,
@@ -190,6 +202,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             pairingCodeTtlMs: this.options.pairingCodeTtlMs,
             requestTimeoutMs: this.options.requestTimeoutMs,
             onAuthorizedMessage: this.authorizedHandler.bind(this),
+            allowGroups: this.options.groupsMode === "simulated",
             conversationStatus: async (botId: string | null) => {
                 if (!this.pipeline || !botId) return undefined;
                 return this.pipeline.summary(botId) as unknown as Record<string, unknown>;
@@ -334,7 +347,9 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
 
         if (
             pathname.startsWith("/operator/delivery/") ||
-            pathname.startsWith("/operator/maintenance/")
+            pathname.startsWith("/operator/maintenance/") ||
+            pathname === "/operator/retention/set" ||
+            pathname === "/operator/media/purge"
         ) {
             return this.handleDeliveryControl(pathname, body, selectorProvided, selector);
         }
@@ -469,6 +484,9 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                 agentKey: typeof params.agentKey === "string" ? params.agentKey : "",
                 workspaceId: typeof params.workspaceId === "string" ? params.workspaceId : undefined,
                 chatType: typeof params.chatType === "string" ? params.chatType : undefined,
+                groupClearedKnowledgeBases: Array.isArray(params.groupClearedKnowledgeBases)
+                    ? params.groupClearedKnowledgeBases.filter((entry): entry is string => typeof entry === "string")
+                    : undefined,
             });
             if (!result.ok) {
                 return json(409, { error: result.blocker.code, detail: result.blocker.detail });
@@ -531,6 +549,15 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         if (pathname === "/operator/maintenance/resume") {
             const result = this.pipeline.resumeMaintenance(botId);
             return json(result.ok ? 200 : 400, result);
+        }
+        if (pathname === "/operator/retention/set") {
+            if (!isRecord(body)) return json(400, { error: "invalid_request" });
+            const result = this.pipeline.setRetention(botId, body.retentionValue, body.retentionUnit);
+            return json(result.ok ? 200 : 400, result);
+        }
+        if (pathname === "/operator/media/purge") {
+            const result = this.pipeline.purgeMedia(botId);
+            return json(200, result);
         }
         return json(404, { error: "not_found" });
     }

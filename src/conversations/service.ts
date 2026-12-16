@@ -9,6 +9,7 @@ import {
     type HostQuestion,
 } from "./clarification.ts";
 import type {
+    AgentAttachmentOutput,
     BindingPermissions,
     BindingSetInput,
     BindingSetResult,
@@ -21,6 +22,7 @@ import type {
     QuestionAnswerInput,
     QuestionContinuationScope,
 } from "./types.ts";
+import type { StagedContextFile } from "./media.ts";
 
 export interface ConversationServiceOptions {
     host: HostClient;
@@ -28,6 +30,7 @@ export interface ConversationServiceOptions {
     now?: () => number;
     createId?: () => string;
     timeZone?: string;
+    groupsMode?: "disabled" | "simulated";
 }
 
 interface ResolvedIsolation {
@@ -91,6 +94,16 @@ function samePermissions(left: BindingPermissions, right: BindingPermissions): b
 
 function blocker(code: string, detail: string): ConversationBlocker {
     return { code, detail };
+}
+
+function groupSourcesCleared(permissions: BindingPermissions, cleared: string[]): boolean {
+    const allowed = new Set(cleared);
+    const sources = permissions.sources;
+    if (sources.kbScope === "all" || sources.webOnMiss) return false;
+    if (sources.kbScope !== "only_chosen" && sources.kbScope !== "none") return false;
+    const used = [...sources.attachedKnowledgeBases, ...sources.usedKnowledgeBases];
+    if (used.some((entry) => !allowed.has(entry))) return false;
+    return true;
 }
 
 type OutcomeScope = {
@@ -259,10 +272,23 @@ function interpretAgentResponse(response: unknown, scope: OutcomeScope): Convers
     if (typeof response.answer !== "string") {
         return blockedFor(scope, "agent_turn_failed", "The Agent response did not contain an answer.", true);
     }
+    let attachments: AgentAttachmentOutput[] | undefined;
+    if (Array.isArray(response.attachments)) {
+        const parsed = response.attachments
+            .filter(isRecord)
+            .map((entry) => ({
+                ...(typeof entry.fileName === "string" ? { fileName: entry.fileName } : {}),
+                ...(typeof entry.mimeType === "string" ? { mimeType: entry.mimeType } : {}),
+                ...(typeof entry.dataBase64 === "string" ? { dataBase64: entry.dataBase64 } : {}),
+            }))
+            .filter((entry) => typeof entry.dataBase64 === "string" && entry.dataBase64.length > 0);
+        if (parsed.length > 0) attachments = parsed;
+    }
     return {
         status: "completed",
         ...scopeFields(scope),
         answer: response.answer,
+        ...(attachments ? { attachments } : {}),
     };
 }
 
@@ -411,6 +437,7 @@ export class ConversationService {
     private readonly now: () => number;
     private readonly createId: () => string;
     private readonly timeZone?: string;
+    private readonly groupsMode: "disabled" | "simulated";
     private readonly locks = new Map<string, Promise<void>>();
 
     constructor(options: ConversationServiceOptions) {
@@ -419,6 +446,7 @@ export class ConversationService {
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
         this.timeZone = options.timeZone;
+        this.groupsMode = options.groupsMode === "simulated" ? "simulated" : "disabled";
     }
 
     private serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -448,14 +476,34 @@ export class ConversationService {
             return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
         }
         const requestedChatType = input.chatType === undefined ? "PRIVATE" : input.chatType;
-        if (requestedChatType === "GROUP") {
+        if (requestedChatType === "GROUP" && this.groupsMode !== "simulated") {
             return {
                 ok: false,
                 blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
             };
         }
-        if (requestedChatType !== "PRIVATE") {
-            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private chat bindings are enabled.") };
+        if (requestedChatType !== "PRIVATE" && requestedChatType !== "GROUP") {
+            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private or simulated group bindings are enabled.") };
+        }
+        let groupCleared: string[] | null = null;
+        if (requestedChatType === "GROUP") {
+            if (!Array.isArray(input.groupClearedKnowledgeBases)) {
+                return {
+                    ok: false,
+                    blocker: blocker("group_sources_required", "Group bindings require explicitly cleared knowledge bases."),
+                };
+            }
+            const normalized = input.groupClearedKnowledgeBases
+                .filter((entry): entry is string => typeof entry === "string")
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0);
+            if (normalized.length !== input.groupClearedKnowledgeBases.length) {
+                return {
+                    ok: false,
+                    blocker: blocker("group_sources_invalid", "Cleared group knowledge bases must be non-empty strings."),
+                };
+            }
+            groupCleared = [...new Set(normalized)];
         }
 
         return this.serialize(`${botId}\u0000${chatId}`, async () => {
@@ -465,6 +513,15 @@ export class ConversationService {
                 return { ok: false, blocker: isolation.blocker };
             }
             const resolved = isolation.value;
+            if (requestedChatType === "GROUP" && !groupSourcesCleared(resolved.permissions, groupCleared ?? [])) {
+                return {
+                    ok: false,
+                    blocker: blocker(
+                        "group_source_not_cleared",
+                        "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
+                    ),
+                };
+            }
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -476,16 +533,27 @@ export class ConversationService {
             }
             const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const now = this.now();
-            const targetChanged = !existing || existing.projectId !== projectId || existing.agentKey !== agentKey || existing.workspaceId !== resolved.workspaceId;
+            const groupJson = groupCleared === null ? null : JSON.stringify([...groupCleared].sort());
+            const existingGroupJson = existing?.group ? JSON.stringify([...existing.group.clearedKnowledgeBases].sort()) : null;
+            const targetChanged =
+                !existing ||
+                existing.projectId !== projectId ||
+                existing.agentKey !== agentKey ||
+                existing.workspaceId !== resolved.workspaceId ||
+                existing.chatType !== requestedChatType ||
+                existingGroupJson !== groupJson;
             const binding: ConversationBinding = {
                 schemaVersion: 1,
                 botId,
                 chatId,
-                chatType: "PRIVATE",
+                chatType: requestedChatType,
                 workspaceId: resolved.workspaceId,
                 projectId,
                 agentKey,
                 permissions: resolved.permissions,
+                ...(requestedChatType === "GROUP" && groupCleared
+                    ? { group: { enabled: true as const, clearedKnowledgeBases: groupCleared } }
+                    : {}),
                 revision: existing ? (targetChanged ? existing.revision + 1 : existing.revision) : 1,
                 generation: existing ? (targetChanged ? existing.generation + 1 : existing.generation) : 1,
                 hostSessionId: existing && !targetChanged ? existing.hostSessionId : null,
@@ -601,6 +669,15 @@ export class ConversationService {
     async handleMessage(
         message: NormalizedInboundMessage,
         context: AuthorizedMessageContext,
+        options?: {
+            contextBuilder?: (input: {
+                binding: ConversationBinding;
+                sessionId: string;
+            }) => Promise<
+                | { ok: true; messageText: string; contextFiles: StagedContextFile[] }
+                | { ok: false; code: string }
+            >;
+        },
     ): Promise<ConversationOutcome> {
         const botId = typeof context.botId === "string" ? context.botId.trim() : "";
         const chatId = typeof message.chat?.id === "string" ? message.chat.id : "";
@@ -615,7 +692,10 @@ export class ConversationService {
         if (!context.owner || message.from?.isBot === true || message.from?.id !== context.owner.userId) {
             return blocked("not_owner", "Only the verified Bot owner may invoke the Agent.");
         }
-        if (message.chat?.type !== "PRIVATE") {
+        if (message.chat?.type !== "PRIVATE" && message.chat?.type !== "GROUP") {
+            return blocked("chat_not_allowed", "Only authorized conversations are enabled.");
+        }
+        if (message.chat?.type === "GROUP" && this.groupsMode !== "simulated") {
             return blocked("chat_not_allowed", "Only authorized private chats are enabled; Groups stay off.");
         }
         if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
@@ -640,6 +720,22 @@ export class ConversationService {
         if (!binding) {
             return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
         }
+        if (binding.chatType === "GROUP") {
+            if (this.groupsMode !== "simulated") {
+                return blocked("groups_disabled", "Group bindings stay disabled until real Group access is verified.");
+            }
+            if (message.chat.type !== "GROUP") {
+                return blocked("chat_type_mismatch", "The Group Binding cannot be used by a private chat.");
+            }
+            if (!binding.group || !groupSourcesCleared(binding.permissions, binding.group.clearedKnowledgeBases)) {
+                return blocked(
+                    "group_source_not_cleared",
+                    "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
+                );
+            }
+        } else if (message.chat.type !== "PRIVATE") {
+            return blocked("chat_type_mismatch", "The private Binding cannot be used by a Group chat.");
+        }
         if (
             binding.hostSessionId &&
             bindings.some(
@@ -660,6 +756,15 @@ export class ConversationService {
             agentKey: binding.agentKey,
         });
         if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
+        if (
+            binding.chatType === "GROUP" &&
+            (!binding.group || !groupSourcesCleared(isolation.value.permissions, binding.group.clearedKnowledgeBases))
+        ) {
+            return blocked(
+                "group_source_not_cleared",
+                "The Agent's sources are no longer limited to sources cleared for the whole Group.",
+            );
+        }
         if (!samePermissions(isolation.value.permissions, binding.permissions)) {
             return blocked(
                 "permissions_changed",
@@ -791,6 +896,34 @@ export class ConversationService {
                 return false;
             }
         };
+        let effectiveMessage = message.text ?? "";
+        let contextFiles: StagedContextFile[] = [];
+        if (options?.contextBuilder) {
+            let built: Awaited<ReturnType<NonNullable<typeof options.contextBuilder>>>;
+            try {
+                built = await options.contextBuilder({ binding, sessionId: hostSessionId });
+            } catch {
+                built = { ok: false, code: "context_staging_failed" };
+            }
+            if (!built.ok) {
+                return blockedFor(
+                    {
+                        botId,
+                        chatId,
+                        projectId: binding.projectId,
+                        agentKey: binding.agentKey,
+                        hostSessionId,
+                        bindingRevision: binding.revision,
+                        bindingGeneration: binding.generation,
+                    },
+                    built.code,
+                    "The attachment context could not be prepared securely; no Agent call was made.",
+                    false,
+                );
+            }
+            effectiveMessage = built.messageText;
+            contextFiles = built.contextFiles;
+        }
         const overdue = resolveRequestedEventTime(
             message.text ?? "",
             message.date,
@@ -821,7 +954,8 @@ export class ConversationService {
         try {
             callResponse = await this.host.call("agent/call", {
                 sessionId: hostSessionId,
-                message: message.text ?? "",
+                message: effectiveMessage,
+                ...(contextFiles.length > 0 ? { context_files: contextFiles } : {}),
             });
         } catch (error) {
             const info = hostErrorInfo(error);
@@ -1093,6 +1227,7 @@ export class ConversationService {
             }
             const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const commandReply = input.itemKind === "command";
+            const noticeReply = input.itemKind === "notice";
             const unboundCommandSnapshot =
                 commandReply &&
                 input.projectId === "" &&
@@ -1123,6 +1258,21 @@ export class ConversationService {
                     blocker: blocker("binding_changed", "The conversation Binding changed after generation."),
                 };
             }
+            if (noticeReply) {
+                if (binding.chatId !== chatId) {
+                    return {
+                        ok: false,
+                        blocker: blocker("binding_changed", "The conversation Binding changed after generation."),
+                    };
+                }
+                if (binding.chatType === "GROUP" && this.groupsMode !== "simulated") {
+                    return {
+                        ok: false,
+                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                    };
+                }
+                return { ok: true };
+            }
             if (!commandReply) {
                 if (!binding.hostSessionId || binding.hostSessionId !== input.hostSessionId) {
                     return {
@@ -1152,6 +1302,26 @@ export class ConversationService {
                 agentKey: binding.agentKey,
             });
             if (!isolation.ok) return { ok: false, blocker: isolation.blocker };
+            if (binding.chatType === "GROUP") {
+                if (this.groupsMode !== "simulated") {
+                    return {
+                        ok: false,
+                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                    };
+                }
+                if (
+                    !binding.group ||
+                    !groupSourcesCleared(isolation.value.permissions, binding.group.clearedKnowledgeBases)
+                ) {
+                    return {
+                        ok: false,
+                        blocker: blocker(
+                            "group_source_not_cleared",
+                            "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
+                        ),
+                    };
+                }
+            }
             if (!samePermissions(isolation.value.permissions, binding.permissions)) {
                 return {
                     ok: false,
