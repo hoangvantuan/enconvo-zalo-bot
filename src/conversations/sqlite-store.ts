@@ -13,9 +13,27 @@ export type InboxStatus =
     | "uncertain"
     | "delivery_uncertain"
     | "delivery_failed"
-    | "delivery_withheld";
+    | "delivery_withheld"
+    | "held";
 
 export type OutboxStatus = "pending" | "sending" | "delivered" | "failed" | "uncertain" | "withheld";
+
+export type OutboxItemKind = "answer" | "command";
+
+export interface DeliveryItemView {
+    messageId: string;
+    chunkIndex: number;
+    chunkTotal: number;
+    status: OutboxStatus;
+    attempts: number;
+    receiptId: string | null;
+    errorCode: string | null;
+    nextAttemptAt: number;
+    createdAt: number;
+    updatedAt: number;
+    inboxStatus: InboxStatus;
+    itemKind: OutboxItemKind;
+}
 
 export interface StoredInboundMessage {
     seq: number;
@@ -33,6 +51,7 @@ export interface StoredInboundMessage {
     ownerChatId: string;
     status: InboxStatus;
     outcomeCode: string | null;
+    command: string | null;
     createdAt: number;
     updatedAt: number;
 }
@@ -53,6 +72,7 @@ export interface StoredOutboxItem {
     chunkTotal: number;
     text: string;
     status: OutboxStatus;
+    itemKind: OutboxItemKind;
     attempts: number;
     nextAttemptAt: number;
     receiptId: string | null;
@@ -74,6 +94,7 @@ export interface EnqueueInboundInput {
     text: string;
     ownerUserId: string;
     ownerChatId: string;
+    command?: string | null;
     now: number;
 }
 
@@ -104,7 +125,23 @@ export interface ConversationSummary {
     failed: number;
     blocked: number;
     withheld: number;
+    held: number;
+    maintenance: boolean;
     oldestPendingAt: number | null;
+}
+
+export interface ReconciliationResult {
+    found: boolean;
+    changed: boolean;
+    status: OutboxStatus | null;
+    earlierUnresolved?: boolean;
+    item: StoredOutboxItem | null;
+}
+
+export interface ReconcileResumeSummary {
+    uncertain: number;
+    withheld: number;
+    failed: number;
 }
 
 const SCHEMA = `
@@ -124,6 +161,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     owner_chat_id TEXT NOT NULL,
     status TEXT NOT NULL,
     outcome_code TEXT,
+    command TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(bot_id, message_id)
@@ -146,6 +184,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     chunk_total INTEGER NOT NULL,
     text TEXT NOT NULL,
     status TEXT NOT NULL,
+    item_kind TEXT NOT NULL DEFAULT 'answer',
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     receipt_id TEXT,
@@ -155,6 +194,11 @@ CREATE TABLE IF NOT EXISTS outbox (
     UNIQUE(bot_id, message_id, chunk_index)
 );
 CREATE INDEX IF NOT EXISTS outbox_message ON outbox(bot_id, message_id, chunk_index);
+CREATE TABLE IF NOT EXISTS bot_state (
+    bot_id TEXT PRIMARY KEY,
+    maintenance INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 export class SqliteConversationStore {
@@ -182,6 +226,14 @@ export class SqliteConversationStore {
         }
         db.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;");
         db.exec(SCHEMA);
+        const inboxColumns = db.prepare("PRAGMA table_info(inbox)").all() as Array<{ name: string }>;
+        if (!inboxColumns.some((column) => column.name === "command")) {
+            db.exec("ALTER TABLE inbox ADD COLUMN command TEXT");
+        }
+        const outboxColumns = db.prepare("PRAGMA table_info(outbox)").all() as Array<{ name: string }>;
+        if (!outboxColumns.some((column) => column.name === "item_kind")) {
+            db.exec("ALTER TABLE outbox ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'answer'");
+        }
         this.database = db;
         return db;
     }
@@ -213,8 +265,8 @@ export class SqliteConversationStore {
                 `INSERT OR IGNORE INTO inbox (
                     bot_id, message_id, chat_id, chat_type, from_id, from_display_name,
                     is_bot, event_name, event_date, text, owner_user_id, owner_chat_id,
-                    status, outcome_code, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', NULL, ?, ?)`,
+                    status, outcome_code, command, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', NULL, ?, ?, ?)`,
             )
             .run(
                 input.botId,
@@ -229,6 +281,7 @@ export class SqliteConversationStore {
                 input.text,
                 input.ownerUserId,
                 input.ownerChatId,
+                input.command ?? null,
                 input.now,
                 input.now,
             );
@@ -246,17 +299,27 @@ export class SqliteConversationStore {
 
     claimAccepted(seq: number, now: number): StoredInboundMessage | null {
         const result = this.db
-            .prepare("UPDATE inbox SET status = 'running', updated_at = ? WHERE seq = ? AND status = 'accepted'")
+            .prepare(
+                "UPDATE inbox SET status = 'running', updated_at = ? WHERE seq = ? AND status = 'accepted' AND command IS NULL",
+            )
             .run(now, seq);
         if (Number(result.changes) !== 1) return null;
         return this.getInbox(seq);
+    }
+
+    releaseInboxClaim(seq: number, now: number): void {
+        this.db
+            .prepare(
+                "UPDATE inbox SET status = 'accepted', updated_at = ? WHERE seq = ? AND status = 'running' AND command IS NULL",
+            )
+            .run(now, seq);
     }
 
     finishInbox(seq: number, status: InboxStatus, outcomeCode: string | null, now: number): void {
         const clearBody = status === "delivered";
         this.db
             .prepare(
-                "UPDATE inbox SET status = ?, outcome_code = ?, text = CASE WHEN ? = 1 THEN NULL ELSE text END, updated_at = ? WHERE seq = ?",
+                "UPDATE inbox SET status = ?, outcome_code = ?, text = CASE WHEN ? = 1 THEN NULL ELSE text END, updated_at = ? WHERE seq = ? AND status != 'held'",
             )
             .run(status, outcomeCode, clearBody ? 1 : 0, now, seq);
     }
@@ -267,18 +330,39 @@ export class SqliteConversationStore {
         chunks: string[],
         now: number,
     ): void {
+        this.saveQueuedReply(seq, routing, chunks, now, "answer");
+    }
+
+    saveCommandReply(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        now: number,
+    ): void {
+        this.saveQueuedReply(seq, routing, chunks, now, "command");
+    }
+
+    private saveQueuedReply(
+        seq: number,
+        routing: ResultRouting,
+        chunks: string[],
+        now: number,
+        itemKind: OutboxItemKind,
+    ): void {
         this.transaction(() => {
             const result = this.db
-                .prepare("UPDATE inbox SET status = 'result_ready', outcome_code = NULL, updated_at = ? WHERE seq = ? AND status = 'running'")
-                .run(now, seq);
+                .prepare(
+                    "UPDATE inbox SET status = 'result_ready', outcome_code = NULL, updated_at = ? WHERE seq = ? AND status = 'running' AND (command IS NOT NULL) = ?",
+                )
+                .run(now, seq, itemKind === "command" ? 1 : 0);
             if (Number(result.changes) !== 1) throw new Error("inbox_not_running");
             const insert = this.db.prepare(
                 `INSERT INTO outbox (
                     bot_id, chat_id, message_id, owner_user_id, owner_chat_id, project_id,
                     agent_key, binding_revision, binding_generation, host_session_id,
-                    chunk_index, chunk_total, text, status, attempts, next_attempt_at,
+                    chunk_index, chunk_total, text, status, item_kind, attempts, next_attempt_at,
                     receipt_id, error_code, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, NULL, NULL, ?, ?)`,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, NULL, NULL, ?, ?)`,
             );
             for (let index = 0; index < chunks.length; index += 1) {
                 insert.run(
@@ -295,6 +379,7 @@ export class SqliteConversationStore {
                     index,
                     chunks.length,
                     chunks[index]!,
+                    itemKind,
                     now,
                     now,
                 );
@@ -343,17 +428,180 @@ export class SqliteConversationStore {
             const remaining = this.db
                 .prepare("SELECT COUNT(*) AS count FROM outbox WHERE bot_id = ? AND message_id = ? AND status != 'delivered'")
                 .get(input.botId, input.messageId) as { count: number | bigint };
-            if (Number(remaining.count) > 0) return { complete: false };
+            this.recalculateInboxForMessage(input.botId, input.messageId, input.now);
+            return { complete: Number(remaining.count) === 0 };
+        });
+    }
+
+    confirmChunkDelivered(input: {
+        botId: string;
+        messageId: string;
+        chunkIndex: number;
+        receiptId: string | null;
+        now: number;
+    }): ReconciliationResult {
+        return this.transaction(() => {
+            const row = this.db
+                .prepare(
+                    "SELECT * FROM outbox WHERE bot_id = ? AND message_id = ? AND chunk_index = ?",
+                )
+                .get(input.botId, input.messageId, input.chunkIndex) as Record<string, any> | undefined;
+            if (!row) return { found: false, changed: false, status: null, item: null };
+            const item = mapOutbox(row);
+            if (item.status === "delivered") {
+                return { found: true, changed: false, status: item.status, item };
+            }
+            if (item.status !== "uncertain") {
+                return { found: true, changed: false, status: item.status, item };
+            }
             this.db
                 .prepare(
-                    "UPDATE inbox SET status = 'delivered', outcome_code = NULL, text = NULL, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+                    "UPDATE outbox SET status = 'delivered', receipt_id = ?, error_code = NULL, updated_at = ? WHERE id = ? AND status = 'uncertain'",
                 )
-                .run(input.now, input.botId, input.messageId);
+                .run(input.receiptId, input.now, item.id);
+            this.recalculateInboxForMessage(input.botId, input.messageId, input.now);
+            const updated = this.getOutboxItem(input.botId, input.messageId, input.chunkIndex);
+            return { found: true, changed: true, status: "delivered", item: updated };
+        });
+    }
+
+    requeueChunk(input: {
+        botId: string;
+        messageId: string;
+        chunkIndex: number;
+        now: number;
+    }): ReconciliationResult {
+        return this.transaction(() => {
+            const row = this.db
+                .prepare(
+                    "SELECT * FROM outbox WHERE bot_id = ? AND message_id = ? AND chunk_index = ?",
+                )
+                .get(input.botId, input.messageId, input.chunkIndex) as Record<string, any> | undefined;
+            if (!row) return { found: false, changed: false, status: null, item: null };
+            const item = mapOutbox(row);
+            if (item.status === "pending" || item.status === "sending" || item.status === "delivered") {
+                return { found: true, changed: false, status: item.status, item };
+            }
+            const earlier = this.db
+                .prepare(
+                    "SELECT COUNT(*) AS count FROM outbox WHERE bot_id = ? AND message_id = ? AND chunk_index < ? AND status != 'delivered'",
+                )
+                .get(input.botId, input.messageId, input.chunkIndex) as { count: number | bigint };
+            if (Number(earlier.count) > 0) {
+                return {
+                    found: true,
+                    changed: false,
+                    status: item.status,
+                    earlierUnresolved: true,
+                    item,
+                };
+            }
+            this.db
+                .prepare(
+                    "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = 0, receipt_id = NULL, error_code = NULL, updated_at = ? WHERE id = ? AND status = ?",
+                )
+                .run(input.now, item.id, item.status);
+            this.recalculateInboxForMessage(input.botId, input.messageId, input.now);
+            const updated = this.getOutboxItem(input.botId, input.messageId, input.chunkIndex);
+            return { found: true, changed: true, status: "pending", item: updated };
+        });
+    }
+
+    private recalculateInboxForMessage(botId: string, messageId: string, now: number): void {
+        const inbox = this.db
+            .prepare("SELECT status FROM inbox WHERE bot_id = ? AND message_id = ?")
+            .get(botId, messageId) as { status: string } | undefined;
+        if (!inbox) return;
+        const rows = this.db
+            .prepare("SELECT status, error_code FROM outbox WHERE bot_id = ? AND message_id = ? ORDER BY chunk_index ASC")
+            .all(botId, messageId) as Array<{ status: string; error_code: string | null }>;
+        if (rows.length === 0) return;
+        if (rows.every((row) => row.status === "delivered")) {
             this.db
                 .prepare("UPDATE outbox SET text = '', updated_at = ? WHERE bot_id = ? AND message_id = ?")
-                .run(input.now, input.botId, input.messageId);
-            return { complete: true };
-        });
+                .run(now, botId, messageId);
+            if (inbox.status === "held") {
+                this.db
+                    .prepare("UPDATE inbox SET updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = 'held'")
+                    .run(now, botId, messageId);
+            } else {
+                this.db
+                    .prepare(
+                        "UPDATE inbox SET status = 'delivered', outcome_code = NULL, text = NULL, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+                    )
+                    .run(now, botId, messageId);
+            }
+            return;
+        }
+        if (inbox.status === "held") return;
+        const pending = rows.find((row) => row.status === "pending" || row.status === "sending");
+        if (pending) {
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'result_ready', outcome_code = NULL, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+                )
+                .run(now, botId, messageId);
+            return;
+        }
+        const uncertain = rows.find((row) => row.status === "uncertain");
+        if (uncertain) {
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'delivery_uncertain', outcome_code = ?, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+                )
+                .run(uncertain.error_code ?? "delivery_confirmation_lost", now, botId, messageId);
+            return;
+        }
+        const withheld = rows.find((row) => row.status === "withheld");
+        if (withheld) {
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'delivery_withheld', outcome_code = ?, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+                )
+                .run(withheld.error_code ?? "delivery_withheld", now, botId, messageId);
+            return;
+        }
+        const failed = rows.find((row) => row.status === "failed");
+        this.db
+            .prepare(
+                "UPDATE inbox SET status = 'delivery_failed', outcome_code = ?, updated_at = ? WHERE bot_id = ? AND message_id = ?",
+            )
+            .run(failed?.error_code ?? "delivery_failed", now, botId, messageId);
+    }
+
+    getOutboxItem(botId: string, messageId: string, chunkIndex: number): StoredOutboxItem | null {
+        const row = this.db
+            .prepare("SELECT * FROM outbox WHERE bot_id = ? AND message_id = ? AND chunk_index = ?")
+            .get(botId, messageId, chunkIndex) as Record<string, any> | undefined;
+        return row ? mapOutbox(row) : null;
+    }
+
+    listDeliveries(botId: string): DeliveryItemView[] {
+        if (!this.exists() || !botId) return [];
+        const rows = this.db
+            .prepare(
+                `SELECT outbox.*, inbox.status AS inbox_status
+                 FROM outbox
+                 LEFT JOIN inbox
+                   ON inbox.bot_id = outbox.bot_id AND inbox.message_id = outbox.message_id
+                 WHERE outbox.bot_id = ?
+                 ORDER BY outbox.id ASC`,
+            )
+            .all(botId) as Array<Record<string, any>>;
+        return rows.map((row) => ({
+            messageId: String(row.message_id),
+            chunkIndex: Number(row.chunk_index),
+            chunkTotal: Number(row.chunk_total),
+            status: String(row.status) as OutboxStatus,
+            attempts: Number(row.attempts),
+            receiptId: row.receipt_id === null || row.receipt_id === undefined ? null : String(row.receipt_id),
+            errorCode: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+            nextAttemptAt: Number(row.next_attempt_at),
+            createdAt: Number(row.created_at),
+            updatedAt: Number(row.updated_at),
+            inboxStatus: String(row.inbox_status ?? "unknown") as InboxStatus,
+            itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : "answer") as OutboxItemKind,
+        }));
     }
 
     markChunkRetry(itemId: number, errorCode: string, nextAttemptAt: number, now: number): void {
@@ -397,9 +645,157 @@ export class SqliteConversationStore {
             }
             this.db
                 .prepare(
-                    "UPDATE inbox SET status = ?, outcome_code = ?, updated_at = ? WHERE bot_id = ? AND message_id = ? AND status != 'delivered'",
+                    "UPDATE inbox SET status = ?, outcome_code = ?, updated_at = ? WHERE bot_id = ? AND message_id = ? AND status NOT IN ('delivered', 'held')",
                 )
                 .run(input.inboxStatus, input.errorCode, input.now, input.botId, input.messageId);
+        });
+    }
+
+    claimNextCommand(botId: string, chatId: string, now: number): StoredInboundMessage | null {
+        return this.transaction(() => {
+            const row = this.db
+                .prepare(
+                    "SELECT seq FROM inbox WHERE bot_id = ? AND chat_id = ? AND status = 'accepted' AND command IS NOT NULL ORDER BY seq ASC LIMIT 1",
+                )
+                .get(botId, chatId) as { seq: number | bigint } | undefined;
+            if (!row) return null;
+            const result = this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'running', updated_at = ? WHERE seq = ? AND status = 'accepted' AND command IS NOT NULL",
+                )
+                .run(now, row.seq);
+            if (Number(result.changes) !== 1) return null;
+            return this.getInbox(Number(row.seq));
+        });
+    }
+
+    releaseCommandClaim(seq: number, now: number): void {
+        this.db
+            .prepare(
+                "UPDATE inbox SET status = 'accepted', updated_at = ? WHERE seq = ? AND status = 'running' AND command IS NOT NULL",
+            )
+            .run(now, seq);
+    }
+
+    listPendingCommandChats(): Array<{ botId: string; chatId: string }> {
+        if (!this.exists()) return [];
+        const rows = this.db
+            .prepare(
+                "SELECT DISTINCT bot_id, chat_id FROM inbox WHERE status = 'accepted' AND command IS NOT NULL ORDER BY bot_id ASC, chat_id ASC",
+            )
+            .all() as Array<{ bot_id: string; chat_id: string }>;
+        return rows.map((row) => ({ botId: row.bot_id, chatId: row.chat_id }));
+    }
+
+    hasOtherActiveWork(botId: string, chatId: string, excludeSeq: number): boolean {
+        const row = this.db
+            .prepare(
+                `SELECT COUNT(*) AS count FROM inbox
+                 WHERE bot_id = ? AND chat_id = ? AND seq != ? AND command IS NULL
+                   AND status IN ('accepted', 'running', 'result_ready', 'delivering')`,
+            )
+            .get(botId, chatId, excludeSeq) as { count: number | bigint };
+        return Number(row.count) > 0;
+    }
+
+    holdOlderWork(botId: string, chatId: string, beforeSeq: number, now: number): number {
+        return this.transaction(() => {
+            const rows = this.db
+                .prepare(
+                    `SELECT seq, message_id FROM inbox
+                     WHERE bot_id = ? AND chat_id = ? AND seq < ? AND command IS NULL
+                       AND status IN ('accepted', 'running', 'result_ready', 'delivering')`,
+                )
+                .all(botId, chatId, beforeSeq) as Array<{ seq: number | bigint; message_id: string }>;
+            if (rows.length === 0) return 0;
+            const holdInbox = this.db.prepare(
+                "UPDATE inbox SET status = 'held', outcome_code = 'reset_by_new', updated_at = ? WHERE seq = ? AND status != 'held'",
+            );
+            const holdOutbox = this.db.prepare(
+                "UPDATE outbox SET status = 'withheld', error_code = 'stale_generation', updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = 'pending'",
+            );
+            for (const row of rows) {
+                holdInbox.run(now, row.seq);
+                holdOutbox.run(now, botId, row.message_id);
+            }
+            return rows.length;
+        });
+    }
+
+    isMaintenance(botId: string): boolean {
+        if (!this.exists() || !botId) return false;
+        const row = this.db
+            .prepare("SELECT maintenance FROM bot_state WHERE bot_id = ?")
+            .get(botId) as { maintenance: number | bigint } | undefined;
+        return row ? Number(row.maintenance) === 1 : false;
+    }
+
+    setMaintenance(botId: string, enabled: boolean, now: number): void {
+        this.db
+            .prepare(
+                `INSERT INTO bot_state (bot_id, maintenance, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(bot_id) DO UPDATE SET maintenance = excluded.maintenance, updated_at = excluded.updated_at`,
+            )
+            .run(botId, enabled ? 1 : 0, now);
+    }
+
+    reconcileBeforeResume(
+        botId: string,
+        activeChatIds: string[],
+        now: number,
+    ): ReconcileResumeSummary {
+        const active = new Set(activeChatIds);
+        return this.transaction(() => {
+            const running = this.db
+                .prepare(
+                    "SELECT seq, chat_id FROM inbox WHERE bot_id = ? AND status = 'running' AND command IS NULL",
+                )
+                .all(botId) as Array<{ seq: number | bigint; chat_id: string }>;
+            const markInboxUncertain = this.db.prepare(
+                "UPDATE inbox SET status = 'uncertain', outcome_code = 'agent_outcome_unknown', updated_at = ? WHERE seq = ? AND status = 'running'",
+            );
+            for (const row of running) {
+                if (!active.has(row.chat_id)) markInboxUncertain.run(now, row.seq);
+            }
+            const sending = this.db
+                .prepare(
+                    "SELECT DISTINCT message_id, chat_id FROM outbox WHERE bot_id = ? AND status = 'sending'",
+                )
+                .all(botId) as Array<{ message_id: string; chat_id: string }>;
+            const markOutboxUncertain = this.db.prepare(
+                "UPDATE outbox SET status = 'uncertain', error_code = 'delivery_confirmation_lost', updated_at = ? WHERE bot_id = ? AND message_id = ? AND status = 'sending'",
+            );
+            const markInboxDeliveryUncertain = this.db.prepare(
+                "UPDATE inbox SET status = 'delivery_uncertain', outcome_code = 'delivery_confirmation_lost', updated_at = ? WHERE bot_id = ? AND message_id = ? AND status IN ('result_ready', 'delivering')",
+            );
+            for (const row of sending) {
+                if (active.has(row.chat_id)) continue;
+                markOutboxUncertain.run(now, botId, row.message_id);
+                markInboxDeliveryUncertain.run(now, botId, row.message_id);
+            }
+            this.db
+                .prepare(
+                    `UPDATE inbox SET status = 'delivery_uncertain',
+                        outcome_code = COALESCE(outcome_code, 'delivery_confirmation_lost'),
+                        updated_at = ?
+                     WHERE bot_id = ? AND status IN ('result_ready', 'delivering')
+                       AND EXISTS (
+                           SELECT 1 FROM outbox
+                           WHERE outbox.bot_id = inbox.bot_id
+                             AND outbox.message_id = inbox.message_id
+                             AND outbox.status = 'uncertain'
+                       )`,
+                )
+                .run(now, botId);
+            const counts = this.db
+                .prepare("SELECT status, COUNT(*) AS count FROM outbox WHERE bot_id = ? GROUP BY status")
+                .all(botId) as Array<{ status: string; count: number | bigint }>;
+            const byStatus = new Map(counts.map((row) => [row.status, Number(row.count)]));
+            return {
+                uncertain: byStatus.get("uncertain") ?? 0,
+                withheld: byStatus.get("withheld") ?? 0,
+                failed: byStatus.get("failed") ?? 0,
+            };
         });
     }
 
@@ -407,7 +803,12 @@ export class SqliteConversationStore {
         this.transaction(() => {
             this.db
                 .prepare(
-                    "UPDATE inbox SET status = 'uncertain', outcome_code = 'agent_outcome_unknown', updated_at = ? WHERE status = 'running'",
+                    "UPDATE inbox SET status = 'accepted', updated_at = ? WHERE status = 'running' AND command IS NOT NULL",
+                )
+                .run(now);
+            this.db
+                .prepare(
+                    "UPDATE inbox SET status = 'uncertain', outcome_code = 'agent_outcome_unknown', updated_at = ? WHERE status = 'running' AND command IS NULL",
                 )
                 .run(now);
             const sending = this.db
@@ -445,7 +846,9 @@ export class SqliteConversationStore {
         if (!this.exists()) return [];
         const rows = this.db
             .prepare(
-                "SELECT DISTINCT bot_id, chat_id FROM inbox WHERE status NOT IN ('delivered', 'blocked', 'failed')",
+                `SELECT DISTINCT bot_id, chat_id FROM inbox
+                 WHERE status NOT IN ('delivered', 'blocked', 'failed', 'held', 'delivery_uncertain', 'delivery_withheld')
+                   AND (command IS NULL OR status IN ('result_ready', 'delivering'))`,
             )
             .all() as Array<{ bot_id: string; chat_id: string }>;
         return rows.map((row) => ({ botId: row.bot_id, chatId: row.chat_id }));
@@ -455,7 +858,11 @@ export class SqliteConversationStore {
         if (!this.exists()) return null;
         const inboxRow = this.db
             .prepare(
-                "SELECT * FROM inbox WHERE bot_id = ? AND chat_id = ? AND status NOT IN ('delivered', 'blocked', 'failed') ORDER BY seq ASC LIMIT 1",
+                `SELECT * FROM inbox
+                 WHERE bot_id = ? AND chat_id = ?
+                   AND status NOT IN ('delivered', 'blocked', 'failed', 'held', 'delivery_uncertain', 'delivery_withheld')
+                   AND (command IS NULL OR status IN ('result_ready', 'delivering'))
+                 ORDER BY seq ASC LIMIT 1`,
             )
             .get(botId, chatId) as Record<string, any> | undefined;
         if (!inboxRow) return null;
@@ -475,30 +882,20 @@ export class SqliteConversationStore {
     }
 
     summary(botId: string): ConversationSummary {
-        if (!botId) {
-            return {
-                accepted: 0,
-                pending: 0,
-                delivered: 0,
-                uncertain: 0,
-                failed: 0,
-                blocked: 0,
-                withheld: 0,
-                oldestPendingAt: null,
-            };
-        }
-        if (!this.exists()) {
-            return {
-                accepted: 0,
-                pending: 0,
-                delivered: 0,
-                uncertain: 0,
-                failed: 0,
-                blocked: 0,
-                withheld: 0,
-                oldestPendingAt: null,
-            };
-        }
+        const empty = (): ConversationSummary => ({
+            accepted: 0,
+            pending: 0,
+            delivered: 0,
+            uncertain: 0,
+            failed: 0,
+            blocked: 0,
+            withheld: 0,
+            held: 0,
+            maintenance: botId ? this.isMaintenance(botId) : false,
+            oldestPendingAt: null,
+        });
+        if (!botId) return empty();
+        if (!this.exists()) return empty();
         const rows = this.db
             .prepare("SELECT status, COUNT(*) AS count, MIN(created_at) AS oldest FROM inbox WHERE bot_id = ? GROUP BY status")
             .all(botId) as Array<{ status: string; count: number | bigint; oldest: number | bigint | null }>;
@@ -527,6 +924,7 @@ export class SqliteConversationStore {
         const failed = (counts.get("failed") ?? 0) + (counts.get("delivery_failed") ?? 0);
         const blocked = counts.get("blocked") ?? 0;
         const withheld = counts.get("delivery_withheld") ?? 0;
+        const held = counts.get("held") ?? 0;
         const pending =
             (counts.get("accepted") ?? 0) +
             (counts.get("running") ?? 0) +
@@ -541,6 +939,8 @@ export class SqliteConversationStore {
             failed,
             blocked,
             withheld,
+            held,
+            maintenance: this.isMaintenance(botId),
             oldestPendingAt,
         };
     }
@@ -572,6 +972,7 @@ function mapInbox(row: Record<string, any>): StoredInboundMessage {
         ownerChatId: String(row.owner_chat_id),
         status: String(row.status) as InboxStatus,
         outcomeCode: row.outcome_code === null || row.outcome_code === undefined ? null : String(row.outcome_code),
+        command: row.command === null || row.command === undefined ? null : String(row.command),
         createdAt: Number(row.created_at),
         updatedAt: Number(row.updated_at),
     };
@@ -594,6 +995,7 @@ function mapOutbox(row: Record<string, any>): StoredOutboxItem {
         chunkTotal: Number(row.chunk_total),
         text: String(row.text ?? ""),
         status: String(row.status) as OutboxStatus,
+        itemKind: (String(row.item_kind ?? "answer") === "command" ? "command" : "answer") as OutboxItemKind,
         attempts: Number(row.attempts),
         nextAttemptAt: Number(row.next_attempt_at),
         receiptId: row.receipt_id === null || row.receipt_id === undefined ? null : String(row.receipt_id),

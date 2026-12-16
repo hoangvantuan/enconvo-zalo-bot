@@ -16,7 +16,11 @@ interface OperatorParams {
         | "binding/set"
         | "binding/get"
         | "binding/list"
-        | "binding/remove";
+        | "binding/remove"
+        | "delivery/list"
+        | "delivery/reconcile"
+        | "maintenance/pause"
+        | "maintenance/resume";
     /** Verified Enconvo bot id; required when more than one bot is configured. */
     botId?: string;
     /** Official Zalo Bot token for the `token` action. */
@@ -35,6 +39,14 @@ interface OperatorParams {
     workspaceId?: string;
     /** Conversation type for `binding/set`; Groups stay disabled. */
     chatType?: string;
+    /** Message id of a queued delivery chunk for `delivery/reconcile`. */
+    messageId?: string;
+    /** Chunk index within a queued delivery message for `delivery/reconcile`. */
+    chunkIndex?: number;
+    /** Operator reconciliation decision for `delivery/reconcile`. */
+    outcome?: "delivered" | "not_delivered";
+    /** Optional external receipt id when confirming a delivered chunk. */
+    receiptId?: string;
 }
 
 type BodyKey =
@@ -45,7 +57,11 @@ type BodyKey =
     | "projectId"
     | "agentKey"
     | "workspaceId"
-    | "chatType";
+    | "chatType"
+    | "messageId"
+    | "chunkIndex"
+    | "outcome"
+    | "receiptId";
 
 type ActionRoute = {
     method: "GET" | "POST";
@@ -71,6 +87,14 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "binding/get": { method: "POST", path: "/operator/binding/get", bodyKeys: ["chatId"] },
     "binding/list": { method: "POST", path: "/operator/binding/list" },
     "binding/remove": { method: "POST", path: "/operator/binding/remove", bodyKeys: ["chatId"] },
+    "delivery/list": { method: "GET", path: "/operator/delivery/list" },
+    "delivery/reconcile": {
+        method: "POST",
+        path: "/operator/delivery/reconcile",
+        bodyKeys: ["messageId", "chunkIndex", "outcome", "receiptId"],
+    },
+    "maintenance/pause": { method: "POST", path: "/operator/maintenance/pause" },
+    "maintenance/resume": { method: "POST", path: "/operator/maintenance/resume" },
 };
 
 function noStoreJson(status: number, body: unknown): Response {
@@ -84,13 +108,16 @@ function noStoreJson(status: number, body: unknown): Response {
 }
 
 /**
- * Private operator control for the Zalo Bot bot owner pairing, polling and
- * per-bot/per-chat Project Bindings. Actions: `status`, `token`,
- * `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`,
+ * Private operator control for the Zalo Bot bot owner pairing, polling,
+ * per-bot/per-chat Project Bindings, redacted per-chunk delivery
+ * reconciliation and persisted Maintenance pause/resume. Actions: `status`,
+ * `token`, `polling/start`, `polling/restore`, `polling/stop`, `pairing/start`,
  * `pairing/confirm`, `pairing/reject`, `disconnect`, `binding/set`,
- * `binding/get`, `binding/list` and `binding/remove`. Responses never contain
- * a bot token. When more than one verified bot is configured, `botId` must be
- * supplied explicitly; ambiguous requests are refused.
+ * `binding/get`, `binding/list`, `binding/remove`, `delivery/list`,
+ * `delivery/reconcile`, `maintenance/pause` and `maintenance/resume`. Responses
+ * never contain a bot token, message body, file path or raw chat id. When more
+ * than one verified bot is configured, `botId` must be supplied explicitly;
+ * ambiguous requests are refused.
  *
  * @param {Request} request - Request object, body is {@link OperatorParams}
  * @private

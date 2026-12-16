@@ -5,8 +5,12 @@ export {
 export {
     SqliteConversationStore,
     type ConversationSummary,
+    type DeliveryItemView,
     type InboxStatus,
+    type OutboxItemKind,
     type OutboxStatus,
+    type ReconciliationResult,
+    type ReconcileResumeSummary,
     type StoredInboundMessage,
     type StoredOutboxItem,
 } from "./sqlite-store.ts";
@@ -14,6 +18,10 @@ export {
     ConversationPipeline,
     type AuthorizationSnapshot,
     type ConversationPipelineOptions,
+    type DeliveryListResult,
+    type MaintenanceResult,
+    type ReconcileDeliveryInput,
+    type ReconcileDeliveryResult,
 } from "./pipeline.ts";
 export {
     classifyDeliveryFailure,

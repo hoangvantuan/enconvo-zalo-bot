@@ -38,6 +38,7 @@ export interface ConversationBinding {
     revision: number;
     generation: number;
     hostSessionId: string | null;
+    lastResetCommandId?: string | null;
     createdAt: number;
     updatedAt: number;
 }
@@ -85,6 +86,7 @@ export interface DeliveryRecheckInput {
     bindingGeneration: number;
     hostSessionId: string;
     ownerUserId: string;
+    itemKind?: "answer" | "command";
 }
 
 export type DeliveryRecheckResult =

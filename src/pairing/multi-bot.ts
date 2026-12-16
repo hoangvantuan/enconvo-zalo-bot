@@ -283,6 +283,13 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             return this.handleBindingPath(pathname, body, selectorProvided, selector);
         }
 
+        if (
+            pathname.startsWith("/operator/delivery/") ||
+            pathname.startsWith("/operator/maintenance/")
+        ) {
+            return this.handleDeliveryControl(pathname, body, selectorProvided, selector);
+        }
+
         const discovered = await this.discoverBots();
         const selection = await this.resolveExistingSelection(discovered, selectorProvided, selector);
         if (selection instanceof Response) return selection;
@@ -434,6 +441,47 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             if (!chatId) return json(400, { error: "chat_id_required" });
             const removed = await this.conversations.removeBinding(botId, chatId);
             return json(200, { removed });
+        }
+        return json(404, { error: "not_found" });
+    }
+
+    private async handleDeliveryControl(
+        pathname: string,
+        body: unknown,
+        selectorProvided: boolean,
+        selector: string,
+    ): Promise<Response> {
+        if (!this.pipeline) return json(503, { error: "host_unavailable" });
+        const discovered = await this.discoverBots();
+        const selection = await this.resolveExistingSelection(discovered, selectorProvided, selector);
+        if (selection instanceof Response) return selection;
+        if (!selection.botId) {
+            return json(409, { error: "bot_not_configured", detail: "Configure and verify a bot token first." });
+        }
+        const botId = selection.botId;
+        if (pathname === "/operator/delivery/list") {
+            return json(200, this.pipeline.listDeliveries(botId));
+        }
+        if (pathname === "/operator/delivery/reconcile") {
+            if (!isRecord(body)) return json(400, { error: "invalid_request" });
+            const result = await this.pipeline.reconcileDelivery(botId, {
+                messageId: body.messageId,
+                chunkIndex: body.chunkIndex,
+                outcome: body.outcome,
+                receiptId: body.receiptId,
+            });
+            if (result.ok) return json(200, result);
+            const error = result.error ?? "delivery_reconcile_failed";
+            const status = error === "delivery_not_found" ? 404 : error.startsWith("invalid_") || error === "message_id_required" ? 400 : 409;
+            return json(status, result);
+        }
+        if (pathname === "/operator/maintenance/pause") {
+            const result = this.pipeline.pauseMaintenance(botId);
+            return json(result.ok ? 200 : 400, result);
+        }
+        if (pathname === "/operator/maintenance/resume") {
+            const result = this.pipeline.resumeMaintenance(botId);
+            return json(result.ok ? 200 : 400, result);
         }
         return json(404, { error: "not_found" });
     }

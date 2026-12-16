@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { LogEntry, LogSink } from "../pairing/types.ts";
 import type {
     AuthorizedMessageContext,
@@ -10,7 +12,9 @@ import type { ConversationService } from "./service.ts";
 import { classifyDeliveryFailure, extractReceiptId, splitUnicodeText } from "./delivery.ts";
 import type {
     ConversationSummary,
+    DeliveryItemView,
     EnqueueInboundInput,
+    ReconcileResumeSummary,
     ResultRouting,
     SqliteConversationStore,
     StoredInboundMessage,
@@ -43,6 +47,37 @@ export interface ConversationPipelineOptions {
     processingEnabled?: boolean;
 }
 
+export interface DeliveryListResult {
+    ok: true;
+    maintenance: boolean;
+    deliveries: DeliveryItemView[];
+    conversation: ConversationSummary;
+}
+
+export interface ReconcileDeliveryInput {
+    messageId?: unknown;
+    chunkIndex?: unknown;
+    outcome?: unknown;
+    receiptId?: unknown;
+}
+
+export interface ReconcileDeliveryResult {
+    ok: boolean;
+    error?: string;
+    detail?: string;
+    outcome?: "requeued" | "marked_delivered" | "unchanged";
+    delivery?: DeliveryItemView | null;
+    conversation?: ConversationSummary;
+}
+
+export interface MaintenanceResult {
+    ok: boolean;
+    error?: string;
+    maintenance: boolean;
+    reconciled?: ReconcileResumeSummary;
+    conversation: ConversationSummary;
+}
+
 type DeliveryStepResult = "continue" | "stop";
 
 function chatKey(botId: string, chatId: string): string {
@@ -51,6 +86,18 @@ function chatKey(botId: string, chatId: string): string {
 
 function defaultLogger(entry: LogEntry): void {
     process.stderr.write(`${JSON.stringify(entry)}\n`);
+}
+
+function detectCommand(text: string): "status" | "new" | null {
+    const trimmed = text.trim();
+    if (trimmed === "/status") return "status";
+    if (trimmed === "/new") return "new";
+    return null;
+}
+
+function conversationAlias(botId: string, chatId: string): string {
+    const digest = createHash("sha256").update(`${botId}\u0000${chatId}`).digest("hex").slice(0, 12);
+    return `conv-${digest}`;
 }
 
 export class ConversationPipeline {
@@ -66,6 +113,8 @@ export class ConversationPipeline {
     private readonly maxAttempts: number;
     private readonly processingEnabled: boolean;
     private readonly activeChats = new Map<string, Promise<void>>();
+    private readonly activeCommands = new Map<string, Promise<void>>();
+    private readonly controlLocks = new Map<string, Promise<void>>();
     private timer: NodeJS.Timeout | null = null;
     private pendingSchedule = false;
     private stopping = false;
@@ -112,6 +161,7 @@ export class ConversationPipeline {
             text: message.text,
             ownerUserId: owner.userId,
             ownerChatId: owner.chatId,
+            command: detectCommand(message.text),
             now: this.now(),
         };
         const result = this.store.enqueueInbound(input);
@@ -122,6 +172,181 @@ export class ConversationPipeline {
 
     summary(botId: string): ConversationSummary {
         return this.store.summary(botId);
+    }
+
+    listDeliveries(botId: string): DeliveryListResult {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        return {
+            ok: true,
+            maintenance: id ? this.store.isMaintenance(id) : false,
+            deliveries: id ? this.store.listDeliveries(id) : [],
+            conversation: this.store.summary(id),
+        };
+    }
+
+    async reconcileDelivery(botId: string, input: ReconcileDeliveryInput): Promise<ReconcileDeliveryResult> {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        if (!id) return { ok: false, error: "bot_id_required" };
+        const messageId = typeof input.messageId === "string" ? input.messageId.trim() : "";
+        if (!messageId) return { ok: false, error: "message_id_required" };
+        const chunkIndex = input.chunkIndex;
+        if (typeof chunkIndex !== "number" || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+            return { ok: false, error: "invalid_chunk_index" };
+        }
+        const outcome = input.outcome;
+        if (outcome !== "delivered" && outcome !== "not_delivered") {
+            return { ok: false, error: "invalid_outcome" };
+        }
+        let receiptId: string | null = null;
+        if (input.receiptId !== undefined && input.receiptId !== null) {
+            if (typeof input.receiptId !== "string") return { ok: false, error: "invalid_receipt_id" };
+            receiptId = input.receiptId.trim().slice(0, 200) || null;
+        }
+        const lockKey = `${id}\u0000${messageId}\u0000${chunkIndex}`;
+        return this.serializeControl(lockKey, async () => {
+            const item = this.store.getOutboxItem(id, messageId, chunkIndex);
+            if (!item) {
+                return {
+                    ok: false,
+                    error: "delivery_not_found",
+                    detail: "The delivery item was not found for this bot.",
+                    conversation: this.store.summary(id),
+                };
+            }
+            if (outcome === "delivered") {
+                const result = this.store.confirmChunkDelivered({
+                    botId: id,
+                    messageId,
+                    chunkIndex,
+                    receiptId: receiptId ?? "operator_confirmed",
+                    now: this.now(),
+                });
+                if (!result.found) {
+                    return {
+                        ok: false,
+                        error: "delivery_not_found",
+                        detail: "The delivery item was not found for this bot.",
+                        conversation: this.store.summary(id),
+                    };
+                }
+                if (result.changed) {
+                    this.log("info", "delivery_reconciled", {
+                        botId: id,
+                        chunkIndex,
+                        outcome: "marked_delivered",
+                    });
+                    this.requestSchedule();
+                }
+                return {
+                    ok: true,
+                    outcome: result.changed ? "marked_delivered" : "unchanged",
+                    delivery: this.deliveryView(id, messageId, chunkIndex),
+                    conversation: this.store.summary(id),
+                };
+            }
+            if (item.status === "pending" || item.status === "sending" || item.status === "delivered") {
+                return {
+                    ok: true,
+                    outcome: "unchanged",
+                    delivery: this.deliveryView(id, messageId, chunkIndex),
+                    conversation: this.store.summary(id),
+                };
+            }
+            const authorized = await this.authorizeDelivery(item);
+            if (!authorized.ok) {
+                this.log("warn", "delivery_reconcile_blocked", {
+                    botId: id,
+                    chunkIndex,
+                    code: authorized.code,
+                });
+                return {
+                    ok: false,
+                    error: authorized.code,
+                    detail: "Delivery authorization could not be verified.",
+                    delivery: this.deliveryView(id, messageId, chunkIndex),
+                    conversation: this.store.summary(id),
+                };
+            }
+            const result = this.store.requeueChunk({
+                botId: id,
+                messageId,
+                chunkIndex,
+                now: this.now(),
+            });
+            if (!result.found) {
+                return {
+                    ok: false,
+                    error: "delivery_not_found",
+                    detail: "The delivery item was not found for this bot.",
+                    conversation: this.store.summary(id),
+                };
+            }
+            if (result.earlierUnresolved) {
+                return {
+                    ok: false,
+                    error: "earlier_chunk_unresolved",
+                    detail: "Earlier chunks must be reconciled before this chunk.",
+                    delivery: this.deliveryView(id, messageId, chunkIndex),
+                    conversation: this.store.summary(id),
+                };
+            }
+            if (result.changed) {
+                this.log("info", "delivery_reconciled", {
+                    botId: id,
+                    chunkIndex,
+                    outcome: "requeued",
+                });
+                if (!this.store.isMaintenance(id)) this.requestSchedule();
+            }
+            return {
+                ok: true,
+                outcome: result.changed ? "requeued" : "unchanged",
+                delivery: this.deliveryView(id, messageId, chunkIndex),
+                conversation: this.store.summary(id),
+            };
+        });
+    }
+
+    pauseMaintenance(botId: string): MaintenanceResult {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        if (!id) {
+            return { ok: false, error: "bot_id_required", maintenance: false, conversation: this.store.summary("") };
+        }
+        this.store.setMaintenance(id, true, this.now());
+        this.log("info", "maintenance_paused", { botId: id });
+        return { ok: true, maintenance: true, conversation: this.store.summary(id) };
+    }
+
+    resumeMaintenance(botId: string): MaintenanceResult {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        if (!id) {
+            return { ok: false, error: "bot_id_required", maintenance: false, conversation: this.store.summary("") };
+        }
+        const activeChatIds: string[] = [];
+        for (const key of this.activeChats.keys()) {
+            const separator = key.indexOf("\u0000");
+            if (separator > 0 && key.slice(0, separator) === id) {
+                activeChatIds.push(key.slice(separator + 1));
+            }
+        }
+        const reconciled = this.store.reconcileBeforeResume(id, activeChatIds, this.now());
+        this.store.setMaintenance(id, false, this.now());
+        this.log("info", "maintenance_resumed", { botId: id });
+        if (this.processingEnabled) this.requestSchedule();
+        return {
+            ok: true,
+            maintenance: false,
+            reconciled,
+            conversation: this.store.summary(id),
+        };
+    }
+
+    private deliveryView(botId: string, messageId: string, chunkIndex: number): DeliveryItemView | null {
+        return (
+            this.store
+                .listDeliveries(botId)
+                .find((entry) => entry.messageId === messageId && entry.chunkIndex === chunkIndex) ?? null
+        );
     }
 
     private requestSchedule(): void {
@@ -140,9 +365,16 @@ export class ConversationPipeline {
             clearTimeout(this.timer);
             this.timer = null;
         }
+        for (const pair of this.store.listPendingCommandChats()) {
+            if (this.store.isMaintenance(pair.botId)) continue;
+            const key = chatKey(pair.botId, pair.chatId);
+            if (this.activeCommands.has(key)) continue;
+            this.spawnCommand(key, pair.botId, pair.chatId);
+        }
         const now = this.now();
         let earliest: number | null = null;
         for (const chat of this.store.listActiveChats()) {
+            if (this.store.isMaintenance(chat.botId)) continue;
             const key = chatKey(chat.botId, chat.chatId);
             if (this.activeChats.has(key)) continue;
             const work = this.store.nextChatWork(chat.botId, chat.chatId, now);
@@ -175,8 +407,118 @@ export class ConversationPipeline {
         this.activeChats.set(key, promise);
     }
 
+    private spawnCommand(key: string, botId: string, chatId: string): void {
+        const promise = this.runCommands(botId, chatId)
+            .catch(() => {
+                this.log("warn", "command_worker_failed", { botId });
+            })
+            .finally(() => {
+                this.activeCommands.delete(key);
+                this.requestSchedule();
+            });
+        this.activeCommands.set(key, promise);
+    }
+
+    private async runCommands(botId: string, chatId: string): Promise<void> {
+        while (!this.stopping && !this.store.isMaintenance(botId)) {
+            const row = this.store.claimNextCommand(botId, chatId, this.now());
+            if (!row) break;
+            await this.processCommand(row);
+        }
+    }
+
+    private async processCommand(row: StoredInboundMessage): Promise<void> {
+        const auth = await this.getAuthorization(row.botId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseCommandClaim(row.seq, this.now());
+            return;
+        }
+        if (!this.matchesInboundAuthorization(row, auth)) {
+            this.store.finishInbox(row.seq, "blocked", "owner_changed", this.now());
+            this.emit({
+                status: "blocked",
+                botId: row.botId,
+                chatId: row.chatId,
+                blocker: { code: "owner_changed", detail: "The current bot owner no longer matches this message." },
+                agentCalled: false,
+            });
+            this.log("warn", "command_blocked", { botId: row.botId, code: "owner_changed" });
+            return;
+        }
+        if (row.command === "status") {
+            await this.processStatusCommand(row);
+            return;
+        }
+        if (row.command === "new") {
+            await this.processNewCommand(row);
+            return;
+        }
+        this.store.finishInbox(row.seq, "blocked", "unknown_command", this.now());
+    }
+
+    private async processStatusCommand(row: StoredInboundMessage): Promise<void> {
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseCommandClaim(row.seq, this.now());
+            return;
+        }
+        const alias = conversationAlias(row.botId, row.chatId);
+        const state = !binding
+            ? "unbound"
+            : this.store.hasOtherActiveWork(row.botId, row.chatId, row.seq)
+              ? "busy"
+              : "idle";
+        const chunks = splitUnicodeText(`Conversation ${alias}: ${state}`, 2000);
+        const routing: ResultRouting = binding
+            ? {
+                  botId: row.botId,
+                  chatId: row.chatId,
+                  messageId: row.messageId,
+                  ownerUserId: row.ownerUserId,
+                  ownerChatId: row.ownerChatId,
+                  projectId: binding.projectId,
+                  agentKey: binding.agentKey,
+                  bindingRevision: binding.revision,
+                  bindingGeneration: binding.generation,
+                  hostSessionId: binding.hostSessionId ?? "",
+              }
+            : {
+                  botId: row.botId,
+                  chatId: row.chatId,
+                  messageId: row.messageId,
+                  ownerUserId: row.ownerUserId,
+                  ownerChatId: row.ownerChatId,
+                  projectId: "",
+                  agentKey: "",
+                  bindingRevision: 0,
+                  bindingGeneration: 0,
+                  hostSessionId: "",
+              };
+        const now = this.now();
+        try {
+            this.store.saveCommandReply(row.seq, routing, chunks, now);
+        } catch {
+            this.store.finishInbox(row.seq, "failed", "result_persist_failed", now);
+            this.log("warn", "command_reply_persist_failed", { botId: row.botId });
+            return;
+        }
+        this.log("info", "status_command_queued", { botId: row.botId });
+    }
+
+    private async processNewCommand(row: StoredInboundMessage): Promise<void> {
+        const held = this.store.holdOlderWork(row.botId, row.chatId, row.seq, this.now());
+        const reset = await this.conversations.resetConversation(row.botId, row.chatId, row.messageId);
+        if (!reset.ok) {
+            this.store.finishInbox(row.seq, "blocked", reset.blocker.code, this.now());
+            this.log("warn", "conversation_reset_blocked", { botId: row.botId, code: reset.blocker.code });
+            return;
+        }
+        this.store.finishInbox(row.seq, "delivered", null, this.now());
+        this.log("info", "conversation_reset", { botId: row.botId, held });
+    }
+
     private async runChat(botId: string, chatId: string): Promise<void> {
-        while (!this.stopping) {
+        while (!this.stopping && !this.store.isMaintenance(botId)) {
             const work = this.store.nextChatWork(botId, chatId, this.now());
             if (!work || work.kind === "wait") break;
             if (work.kind === "process") {
@@ -191,11 +533,21 @@ export class ConversationPipeline {
     private async processMessage(seq: number): Promise<void> {
         const row = this.store.claimAccepted(seq, this.now());
         if (!row) return;
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseInboxClaim(seq, this.now());
+            return;
+        }
         if (row.text === null) {
             this.store.finishInbox(row.seq, "blocked", "text_unavailable", this.now());
             return;
         }
         const auth = await this.getAuthorization(row.botId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseInboxClaim(seq, this.now());
+            return;
+        }
+        const current = this.store.getInbox(seq);
+        if (!current || current.status !== "running") return;
         if (!this.matchesInboundAuthorization(row, auth)) {
             this.store.finishInbox(row.seq, "blocked", "owner_changed", this.now());
             this.emit({
@@ -236,6 +588,8 @@ export class ConversationPipeline {
                 agentCalled: false,
             };
         }
+        const afterTurn = this.store.getInbox(seq);
+        if (!afterTurn || afterTurn.status !== "running") return;
         if (outcome.status === "blocked") {
             this.store.finishInbox(row.seq, "blocked", outcome.blocker.code, this.now());
             this.emit(outcome);
@@ -302,14 +656,16 @@ export class ConversationPipeline {
         return true;
     }
 
-    private async deliverItem(item: StoredOutboxItem): Promise<DeliveryStepResult> {
+    private async authorizeDelivery(
+        item: StoredOutboxItem,
+    ): Promise<{ ok: true; token: string } | { ok: false; code: string }> {
         const auth = await this.getAuthorization(item.botId);
         if (!this.matchesOutboundAuthorization(item, auth)) {
-            return this.withholdItem(item, "owner_changed");
+            return { ok: false, code: "owner_changed" };
         }
         const token = await this.getToken(item.botId);
         if (typeof token !== "string" || token.trim().length === 0) {
-            return this.withholdItem(item, "token_unavailable");
+            return { ok: false, code: "token_unavailable" };
         }
         let recheck: Awaited<ReturnType<ConversationService["recheckDelivery"]>>;
         try {
@@ -322,6 +678,7 @@ export class ConversationPipeline {
                 bindingGeneration: item.bindingGeneration,
                 hostSessionId: item.hostSessionId,
                 ownerUserId: item.ownerUserId,
+                itemKind: item.itemKind,
             });
         } catch {
             recheck = {
@@ -329,12 +686,20 @@ export class ConversationPipeline {
                 blocker: { code: "access_recheck_failed", detail: "Access could not be verified before delivery." },
             };
         }
-        if (!recheck.ok) return this.withholdItem(item, recheck.blocker.code);
+        if (!recheck.ok) return { ok: false, code: recheck.blocker.code };
+        return { ok: true, token };
+    }
+
+    private async deliverItem(item: StoredOutboxItem): Promise<DeliveryStepResult> {
+        if (this.store.isMaintenance(item.botId)) return "stop";
+        const authorized = await this.authorizeDelivery(item);
+        if (!authorized.ok) return this.withholdItem(item, authorized.code);
+        if (this.store.isMaintenance(item.botId)) return "stop";
         if (!this.store.markChunkSending(item.id, item.botId, item.messageId, this.now())) return "stop";
         try {
             const result = await this.sendMessage({
                 botId: item.botId,
-                token,
+                token: authorized.token,
                 chatId: item.chatId,
                 text: item.text,
                 messageId: item.messageId,
@@ -438,6 +803,19 @@ export class ConversationPipeline {
         }
     }
 
+    private serializeControl<T>(key: string, work: () => Promise<T>): Promise<T> {
+        const previous = this.controlLocks.get(key) ?? Promise.resolve();
+        const run = previous.then(work, work);
+        const tail = run.then(
+            () => undefined,
+            () => undefined,
+        );
+        this.controlLocks.set(key, tail);
+        return run.finally(() => {
+            if (this.controlLocks.get(key) === tail) this.controlLocks.delete(key);
+        });
+    }
+
     private log(level: LogEntry["level"], event: string, fields?: LogEntry["fields"]): void {
         this.logger({ level, event, ...(fields ? { fields } : {}) });
     }
@@ -449,9 +827,10 @@ export class ConversationPipeline {
             this.timer = null;
         }
         if (!options.abandonInFlight) {
-            await Promise.allSettled([...this.activeChats.values()]);
+            await Promise.allSettled([...this.activeChats.values(), ...this.activeCommands.values()]);
         }
         this.activeChats.clear();
+        this.activeCommands.clear();
         this.store.close();
     }
 }

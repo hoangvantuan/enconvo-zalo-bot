@@ -305,6 +305,7 @@ export class ConversationService {
                 revision: existing ? (targetChanged ? existing.revision + 1 : existing.revision) : 1,
                 generation: existing ? (targetChanged ? existing.generation + 1 : existing.generation) : 1,
                 hostSessionId: existing && !targetChanged ? existing.hostSessionId : null,
+                lastResetCommandId: existing && !targetChanged ? existing.lastResetCommandId ?? null : null,
                 createdAt: existing ? existing.createdAt : now,
                 updatedAt: now,
             };
@@ -322,6 +323,58 @@ export class ConversationService {
                 };
             }
             return { ok: true, binding };
+        });
+    }
+
+    async resetConversation(
+        botIdInput: string,
+        chatIdInput: string,
+        commandMessageId: string,
+    ): Promise<{ ok: true; binding: ConversationBinding } | { ok: false; blocker: ConversationBlocker }> {
+        const botId = botIdInput.trim();
+        const chatId = chatIdInput.trim();
+        if (!botId || !chatId) {
+            return { ok: false, blocker: blocker("binding_missing", "The conversation has no Binding to reset.") };
+        }
+        if (!commandMessageId.trim()) {
+            return { ok: false, blocker: blocker("reset_id_required", "A reset command id is required.") };
+        }
+        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+            let bindings: ConversationBinding[];
+            try {
+                bindings = await this.store.load(botId);
+            } catch {
+                return {
+                    ok: false,
+                    blocker: blocker("binding_store_unavailable", "Stored bindings could not be read."),
+                };
+            }
+            const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
+            if (!existing) {
+                return { ok: false, blocker: blocker("binding_missing", "This conversation has no verified Binding.") };
+            }
+            if (existing.lastResetCommandId === commandMessageId) {
+                return { ok: true, binding: existing };
+            }
+            const updated: ConversationBinding = {
+                ...existing,
+                generation: existing.generation + 1,
+                hostSessionId: null,
+                lastResetCommandId: commandMessageId,
+                updatedAt: this.now(),
+            };
+            const next = bindings.map((entry) =>
+                entry.botId === botId && entry.chatId === chatId ? updated : entry,
+            );
+            try {
+                await this.store.save(botId, next);
+            } catch {
+                return {
+                    ok: false,
+                    blocker: blocker("binding_store_unavailable", "The reset Binding could not be stored."),
+                };
+            }
+            return { ok: true, binding: updated };
         });
     }
 
@@ -384,162 +437,220 @@ export class ConversationService {
         if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
         if (!chatId) return blocked("chat_id_required", "A chat id is required.");
 
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
-            let bindings: ConversationBinding[];
+        const lockKey = `${botId}\u0000${chatId}`;
+        let bindings: ConversationBinding[];
+        let binding: ConversationBinding | undefined;
+        try {
+            const loaded = await this.serialize(lockKey, async () => {
+                const current = await this.store.load(botId);
+                return {
+                    current,
+                    match: current.find((entry) => entry.botId === botId && entry.chatId === chatId),
+                };
+            });
+            bindings = loaded.current;
+            binding = loaded.match;
+        } catch {
+            return blocked("binding_store_unavailable", "Stored bindings could not be read.");
+        }
+        if (!binding) {
+            return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
+        }
+        if (
+            binding.hostSessionId &&
+            bindings.some(
+                (entry) =>
+                    !(entry.botId === botId && entry.chatId === chatId) &&
+                    entry.hostSessionId === binding.hostSessionId,
+            )
+        ) {
+            return blocked(
+                "session_isolation_unproven",
+                "The bound host session is shared with another conversation Binding.",
+            );
+        }
+
+        const isolation = await resolveIsolation(this.host, {
+            workspaceId: binding.workspaceId,
+            projectId: binding.projectId,
+            agentKey: binding.agentKey,
+        });
+        if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
+        if (!samePermissions(isolation.value.permissions, binding.permissions)) {
+            return blocked(
+                "permissions_changed",
+                "The Agent's permissions changed since the Binding was verified; revalidate the Binding.",
+            );
+        }
+
+        let hostSessionId = binding.hostSessionId;
+        let bindingsToSave: ConversationBinding[] | null = null;
+        if (hostSessionId) {
+            let stored: unknown;
             try {
-                bindings = await this.store.load(botId);
+                stored = await this.host.call("search/get_chat_session", { sessionId: hostSessionId });
             } catch {
-                return blocked("binding_store_unavailable", "Stored bindings could not be read.");
+                stored = null;
             }
-            const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
-            if (!binding) {
-                return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
+            if (!isRecord(stored)) {
+                return blocked("session_lost", "The bound host session was not found; no replacement was created.");
             }
-            if (
-                binding.hostSessionId &&
-                bindings.some(
-                    (entry) =>
-                        !(entry.botId === botId && entry.chatId === chatId) &&
-                        entry.hostSessionId === binding.hostSessionId,
-                )
-            ) {
+            if (!this.sessionMatches(stored, binding, hostSessionId)) {
                 return blocked(
                     "session_isolation_unproven",
-                    "The bound host session is shared with another conversation Binding.",
+                    "The host session placement or Agent no longer matches this Binding.",
                 );
             }
-
-            const isolation = await resolveIsolation(this.host, {
-                workspaceId: binding.workspaceId,
-                projectId: binding.projectId,
-                agentKey: binding.agentKey,
-            });
-            if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
-            if (!samePermissions(isolation.value.permissions, binding.permissions)) {
+        } else {
+            const sessionId = this.createId();
+            if (bindings.some((entry) => entry.hostSessionId === sessionId)) {
                 return blocked(
-                    "permissions_changed",
-                    "The Agent's permissions changed since the Binding was verified; revalidate the Binding.",
+                    "session_isolation_unproven",
+                    "The new host session id is already bound to another conversation.",
                 );
             }
-
-            let hostSessionId = binding.hostSessionId;
-            let bindingsToSave: ConversationBinding[] | null = null;
-            if (hostSessionId) {
-                let stored: unknown;
-                try {
-                    stored = await this.host.call("search/get_chat_session", { sessionId: hostSessionId });
-                } catch {
-                    stored = null;
-                }
-                if (!isRecord(stored)) {
-                    return blocked("session_lost", "The bound host session was not found; no replacement was created.");
-                }
-                if (!this.sessionMatches(stored, binding, hostSessionId)) {
-                    return blocked(
-                        "session_isolation_unproven",
-                        "The host session placement or Agent no longer matches this Binding.",
-                    );
-                }
-            } else {
-                const sessionId = this.createId();
-                if (bindings.some((entry) => entry.hostSessionId === sessionId)) {
-                    return blocked(
-                        "session_isolation_unproven",
-                        "The new host session id is already bound to another conversation.",
-                    );
-                }
-                let createResponse: unknown;
-                try {
-                    createResponse = await this.host.call("search/create_chat_session", {
-                        sessionId,
-                        extensionName: isolation.value.extensionName,
-                        commandName: isolation.value.commandName,
-                        title: `Zalo Bot: ${botId} / ${chatId}`,
-                        status: "idle",
-                        projectId: binding.projectId,
-                    });
-                } catch {
-                    createResponse = null;
-                }
-                if (
-                    !isRecord(createResponse) ||
-                    createResponse.projectId !== binding.projectId ||
-                    !this.commandMatches(createResponse, isolation.value)
-                ) {
-                    return blocked(
-                        "session_placement_mismatch",
-                        "The host did not confirm the new session was placed in the bound Project for the bound Agent.",
-                    );
-                }
-                let stored: unknown;
-                try {
-                    stored = await this.host.call("search/get_chat_session", { sessionId });
-                } catch {
-                    stored = null;
-                }
-                if (!isRecord(stored)) {
-                    return blocked("session_lost", "The new host session could not be read back for verification.");
-                }
-                if (!this.sessionMatches(stored, binding, sessionId)) {
-                    return blocked(
-                        "session_placement_mismatch",
-                        "The host stored the new session in a different Project or Agent than the Binding.",
-                    );
-                }
-                hostSessionId = sessionId;
-                const updated: ConversationBinding = { ...binding, hostSessionId, updatedAt: this.now() };
-                bindingsToSave = bindings.map((entry) =>
-                    entry.botId === botId && entry.chatId === chatId ? updated : entry,
-                );
-            }
-
-            let callResponse: unknown;
+            let createResponse: unknown;
             try {
-                callResponse = await this.host.call("agent/call", {
-                    sessionId: hostSessionId,
-                    message: message.text ?? "",
+                createResponse = await this.host.call("search/create_chat_session", {
+                    sessionId,
+                    extensionName: isolation.value.extensionName,
+                    commandName: isolation.value.commandName,
+                    title: `Zalo Bot: ${botId} / ${chatId}`,
+                    status: "idle",
+                    projectId: binding.projectId,
                 });
             } catch {
-                callResponse = null;
+                createResponse = null;
             }
-            if (!isRecord(callResponse)) {
-                return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+            if (
+                !isRecord(createResponse) ||
+                createResponse.projectId !== binding.projectId ||
+                !this.commandMatches(createResponse, isolation.value)
+            ) {
+                return blocked(
+                    "session_placement_mismatch",
+                    "The host did not confirm the new session was placed in the bound Project for the bound Agent.",
+                );
             }
-            if (callResponse.agent !== binding.agentKey) {
-                return blocked("agent_identity_mismatch", "The correlated answer came from a different Agent.", true);
+            let stored: unknown;
+            try {
+                stored = await this.host.call("search/get_chat_session", { sessionId });
+            } catch {
+                stored = null;
             }
-            if (typeof callResponse.error === "string" && callResponse.error.trim()) {
-                return blocked("agent_turn_failed", "The Agent turn returned an error.", true);
+            if (!isRecord(stored)) {
+                return blocked("session_lost", "The new host session could not be read back for verification.");
             }
-            if (callResponse.status !== "done") {
-                return blocked("agent_turn_incomplete", "The Agent turn did not finish with done status.", true);
+            if (!this.sessionMatches(stored, binding, sessionId)) {
+                return blocked(
+                    "session_placement_mismatch",
+                    "The host stored the new session in a different Project or Agent than the Binding.",
+                );
             }
-            if (callResponse.question !== undefined && callResponse.question !== null) {
-                return blocked("agent_turn_question", "The Agent asked a question instead of completing the turn.", true);
-            }
-            if (typeof callResponse.answer !== "string") {
-                return blocked("agent_turn_failed", "The Agent response did not contain an answer.", true);
-            }
+            hostSessionId = sessionId;
+            const updated: ConversationBinding = { ...binding, hostSessionId, updatedAt: this.now() };
+            bindingsToSave = bindings.map((entry) =>
+                entry.botId === botId && entry.chatId === chatId ? updated : entry,
+            );
+        }
 
-            if (bindingsToSave) {
-                try {
-                    await this.store.save(botId, bindingsToSave);
-                } catch {
-                    return blocked("binding_store_unavailable", "The verified host session could not be recorded.", false);
+        const stillCurrent = await this.serialize(lockKey, async () => {
+            try {
+                const currentBindings = await this.store.load(botId);
+                const current = currentBindings.find(
+                    (entry) => entry.botId === botId && entry.chatId === chatId,
+                );
+                if (!current) return false;
+                if (current.revision !== binding.revision || current.generation !== binding.generation) {
+                    return false;
                 }
+                if (bindingsToSave) return current.hostSessionId === null;
+                return current.hostSessionId === hostSessionId;
+            } catch {
+                return false;
             }
-            return {
-                status: "completed",
-                botId,
-                chatId,
-                projectId: binding.projectId,
-                agentKey: binding.agentKey,
-                hostSessionId,
-                bindingRevision: binding.revision,
-                bindingGeneration: binding.generation,
-                answer: callResponse.answer,
-            };
         });
+        if (!stillCurrent) {
+            return blocked(
+                "binding_changed",
+                "The conversation Binding changed while the turn was being prepared.",
+                false,
+            );
+        }
+
+        let callResponse: unknown;
+        try {
+            callResponse = await this.host.call("agent/call", {
+                sessionId: hostSessionId,
+                message: message.text ?? "",
+            });
+        } catch {
+            callResponse = null;
+        }
+        if (!isRecord(callResponse)) {
+            return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+        }
+        if (callResponse.agent !== binding.agentKey) {
+            return blocked("agent_identity_mismatch", "The correlated answer came from a different Agent.", true);
+        }
+        if (typeof callResponse.error === "string" && callResponse.error.trim()) {
+            return blocked("agent_turn_failed", "The Agent turn returned an error.", true);
+        }
+        if (callResponse.status !== "done") {
+            return blocked("agent_turn_incomplete", "The Agent turn did not finish with done status.", true);
+        }
+        if (callResponse.question !== undefined && callResponse.question !== null) {
+            return blocked("agent_turn_question", "The Agent asked a question instead of completing the turn.", true);
+        }
+        if (typeof callResponse.answer !== "string") {
+            return blocked("agent_turn_failed", "The Agent response did not contain an answer.", true);
+        }
+
+        if (bindingsToSave) {
+            let saved = false;
+            try {
+                saved = await this.serialize(lockKey, async () => {
+                    const currentBindings = await this.store.load(botId);
+                    const current = currentBindings.find(
+                        (entry) => entry.botId === botId && entry.chatId === chatId,
+                    );
+                    if (
+                        !current ||
+                        current.revision !== binding.revision ||
+                        current.generation !== binding.generation ||
+                        current.hostSessionId !== null
+                    ) {
+                        return false;
+                    }
+                    const updated: ConversationBinding = { ...current, hostSessionId, updatedAt: this.now() };
+                    const next = currentBindings.map((entry) =>
+                        entry.botId === botId && entry.chatId === chatId ? updated : entry,
+                    );
+                    await this.store.save(botId, next);
+                    return true;
+                });
+            } catch {
+                return blocked("binding_store_unavailable", "The verified host session could not be recorded.", false);
+            }
+            if (!saved) {
+                return blocked(
+                    "binding_changed",
+                    "The conversation Binding changed while the Agent turn was running.",
+                    true,
+                );
+            }
+        }
+        return {
+            status: "completed",
+            botId,
+            chatId,
+            projectId: binding.projectId,
+            agentKey: binding.agentKey,
+            hostSessionId,
+            bindingRevision: binding.revision,
+            bindingGeneration: binding.generation,
+            answer: callResponse.answer,
+        };
     }
 
     async recheckDelivery(input: DeliveryRecheckInput): Promise<DeliveryRecheckResult> {
@@ -559,10 +670,24 @@ export class ConversationService {
                 };
             }
             const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
+            const commandReply = input.itemKind === "command";
+            const unboundCommandSnapshot =
+                commandReply &&
+                input.projectId === "" &&
+                input.agentKey === "" &&
+                input.bindingRevision === 0 &&
+                input.bindingGeneration === 0;
             if (!binding) {
+                if (unboundCommandSnapshot) return { ok: true };
                 return {
                     ok: false,
                     blocker: blocker("binding_missing", "The conversation Binding no longer exists."),
+                };
+            }
+            if (unboundCommandSnapshot) {
+                return {
+                    ok: false,
+                    blocker: blocker("binding_changed", "The conversation Binding changed after generation."),
                 };
             }
             if (
@@ -576,26 +701,28 @@ export class ConversationService {
                     blocker: blocker("binding_changed", "The conversation Binding changed after generation."),
                 };
             }
-            if (!binding.hostSessionId || binding.hostSessionId !== input.hostSessionId) {
-                return {
-                    ok: false,
-                    blocker: blocker("session_changed", "The bound host session changed after generation."),
-                };
-            }
-            if (
-                bindings.some(
-                    (entry) =>
-                        !(entry.botId === botId && entry.chatId === chatId) &&
-                        entry.hostSessionId === binding.hostSessionId,
-                )
-            ) {
-                return {
-                    ok: false,
-                    blocker: blocker(
-                        "session_isolation_unproven",
-                        "The bound host session is shared with another conversation Binding.",
-                    ),
-                };
+            if (!commandReply) {
+                if (!binding.hostSessionId || binding.hostSessionId !== input.hostSessionId) {
+                    return {
+                        ok: false,
+                        blocker: blocker("session_changed", "The bound host session changed after generation."),
+                    };
+                }
+                if (
+                    bindings.some(
+                        (entry) =>
+                            !(entry.botId === botId && entry.chatId === chatId) &&
+                            entry.hostSessionId === binding.hostSessionId,
+                    )
+                ) {
+                    return {
+                        ok: false,
+                        blocker: blocker(
+                            "session_isolation_unproven",
+                            "The bound host session is shared with another conversation Binding.",
+                        ),
+                    };
+                }
             }
             const isolation = await resolveIsolation(this.host, {
                 workspaceId: binding.workspaceId,
@@ -612,9 +739,17 @@ export class ConversationService {
                     ),
                 };
             }
+            if (commandReply) return { ok: true };
+            const bindingSessionId = binding.hostSessionId;
+            if (!bindingSessionId) {
+                return {
+                    ok: false,
+                    blocker: blocker("session_changed", "The bound host session changed after generation."),
+                };
+            }
             let stored: unknown;
             try {
-                stored = await this.host.call("search/get_chat_session", { sessionId: binding.hostSessionId });
+                stored = await this.host.call("search/get_chat_session", { sessionId: bindingSessionId });
             } catch {
                 stored = null;
             }
@@ -624,7 +759,7 @@ export class ConversationService {
                     blocker: blocker("session_lost", "The bound host session was not found; delivery was withheld."),
                 };
             }
-            if (!this.sessionMatches(stored, binding, binding.hostSessionId)) {
+            if (!this.sessionMatches(stored, binding, bindingSessionId)) {
                 return {
                     ok: false,
                     blocker: blocker(
