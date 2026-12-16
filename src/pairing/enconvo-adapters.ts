@@ -56,33 +56,67 @@ export interface EnconvoProtectedSettingsOptions {
     tokenKey?: string;
 }
 
+type ProtectedSettingsNative = Pick<EnconvoNativeApi, "CommandManageUtils" | "PreferenceManageUtils"> &
+    Partial<Pick<EnconvoNativeApi, "EncryptUtils">>;
+
 /**
  * Stores the Zalo Bot token as an encrypted Enconvo password preference.
- * Saving calls `PreferenceManageUtils.updatePreference({ encrypt: true })`
- * and loading calls `CommandManageUtils.loadCommandConfig({ decrypt: true })`,
- * which decrypts preferences declared with `type: "password"`.
+ * Saving calls `PreferenceManageUtils.updatePreference({ encrypt: true })`.
+ * The declared legacy `bot_token` is decrypted by
+ * `CommandManageUtils.loadCommandConfig({ decrypt: true })`, but the installed
+ * SDK only decrypts preferences declared as `type: "password"` in the manifest.
+ * Per-bot `bot_token:<hash>` keys are dynamic and undeclared, so they are read
+ * raw and explicitly opened through the native `EncryptUtils.decrypt`; missing,
+ * plaintext, empty or unreadable dynamic values fail closed without falling back
+ * to the legacy slot.
  */
 export class EnconvoProtectedSettings implements ProtectedSettings {
-    private readonly native: Pick<EnconvoNativeApi, "CommandManageUtils" | "PreferenceManageUtils">;
+    private readonly native: ProtectedSettingsNative;
     private readonly commandKey: string;
     private readonly tokenKey: string;
 
-    constructor(
-        native: Pick<EnconvoNativeApi, "CommandManageUtils" | "PreferenceManageUtils">,
-        options: EnconvoProtectedSettingsOptions = {},
-    ) {
+    constructor(native: ProtectedSettingsNative, options: EnconvoProtectedSettingsOptions = {}) {
         this.native = native;
         this.commandKey = options.commandKey ?? DEFAULT_ZALO_BOT_COMMAND_KEY;
         this.tokenKey = options.tokenKey ?? "bot_token";
     }
 
+    private isScopedToken(): boolean {
+        return this.tokenKey !== "bot_token";
+    }
+
+    private async decryptScopedToken(raw: string): Promise<string | null> {
+        const encryptUtils = this.native.EncryptUtils;
+        if (!encryptUtils || typeof encryptUtils.decrypt !== "function") return null;
+        let decrypted: unknown;
+        try {
+            decrypted = await encryptUtils.decrypt(raw);
+        } catch {
+            return null;
+        }
+        if (typeof decrypted !== "string" || decrypted.length === 0) return null;
+        // A stored scoped token that did not change when opened was not sealed
+        // or could not be opened; never pass it to the Zalo API.
+        if (decrypted === raw) return null;
+        return decrypted.trim().length > 0 ? decrypted : null;
+    }
+
     async getToken(): Promise<string | null> {
+        if (!this.isScopedToken()) {
+            const config = await this.native.CommandManageUtils.loadCommandConfig({
+                commandKey: this.commandKey,
+                decrypt: true,
+            });
+            const value = config[this.tokenKey];
+            return typeof value === "string" && value.trim().length > 0 ? value : null;
+        }
         const config = await this.native.CommandManageUtils.loadCommandConfig({
             commandKey: this.commandKey,
-            decrypt: true,
+            decrypt: false,
         });
-        const value = config[this.tokenKey];
-        return typeof value === "string" && value.trim().length > 0 ? value : null;
+        const raw = config[this.tokenKey];
+        if (typeof raw !== "string" || raw.length === 0) return null;
+        return this.decryptScopedToken(raw);
     }
 
     async setToken(token: string): Promise<void> {
@@ -92,6 +126,16 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
             value: token,
             encrypt: true,
         });
+        if (this.isScopedToken()) {
+            const readBack = await this.getToken().catch(() => null);
+            if (readBack !== token) {
+                await this.native.PreferenceManageUtils.removePreferenceKeys({
+                    preferenceKey: this.commandKey,
+                    keys: [this.tokenKey],
+                }).catch(() => {});
+                throw new Error("protected_token_storage_verification_failed");
+            }
+        }
     }
 
     async deleteToken(): Promise<void> {
@@ -103,7 +147,7 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
 }
 
 export function createEnconvoProtectedSettings(
-    native: Pick<EnconvoNativeApi, "CommandManageUtils" | "PreferenceManageUtils">,
+    native: ProtectedSettingsNative,
     options: EnconvoProtectedSettingsOptions = {},
 ): EnconvoProtectedSettings {
     return new EnconvoProtectedSettings(native, options);

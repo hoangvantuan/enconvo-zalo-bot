@@ -20,6 +20,11 @@ const BAD_TOKEN = "wrong-bot-token-sdk-context-9d1c";
 const OWNER_ID = "owner-sdk-context-1";
 const OWNER_NAME = "Anh Tuấn SDK";
 const BOT_ID = "bot-sdk-context";
+const TOKEN_A = "secret-bot-token-sdk-multi-a-5a6b";
+const TOKEN_B = "secret-bot-token-sdk-multi-b-7c8d";
+const BOT_A = "bot-sdk-multi-a";
+const BOT_B = "bot-sdk-multi-b";
+const DYNAMIC_KEY_B = "bot_token:" + crypto.createHash("sha256").update(BOT_B).digest("hex").slice(0, 32);
 
 const TEST_SEAL_KEY = crypto.createHash("sha256").update("sdk-context-seal-test-key").digest();
 const TEST_SEAL_IV = crypto.createHash("sha256").update("sdk-context-seal-iv").digest().subarray(0, 12);
@@ -466,6 +471,446 @@ function preferenceFilePath() {
     return path.join(process.env.HOME || "", ".config", "enconvo", "installed_preferences", "zalo_bot|zalo_bot.json");
 }
 
+function pairingDataDir() {
+    return path.join(process.env.HOME || "", ".config", "enconvo", ".support", "zalo_bot", "pairing");
+}
+
+function readPreferenceSnapshot() {
+    const file = preferenceFilePath();
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readKvSnapshot(kvFile) {
+    if (!fs.existsSync(kvFile)) return {};
+    return JSON.parse(fs.readFileSync(kvFile, "utf8"));
+}
+
+function homeContainsSecret(secret) {
+    const root = process.env.HOME || "";
+    if (!root || !fs.existsSync(root)) return false;
+    const stack = [root];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        let entries;
+        try {
+            entries = fs.readdirSync(current, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const entry of entries) {
+            const target = path.join(current, entry.name);
+            if (entry.isDirectory()) {
+                stack.push(target);
+            } else if (entry.isFile()) {
+                try {
+                    if (fs.readFileSync(target).includes(Buffer.from(secret, "utf8"))) return true;
+                } catch {}
+            }
+        }
+    }
+    return false;
+}
+
+/** Local Zalo Bot Platform double serving two token-scoped fake bots. */
+class FakeMultiZalo {
+    constructor() {
+        this.server = null;
+        this.url = "";
+        this.bots = new Map();
+        this.webhooks = new Map();
+        this.updates = new Map();
+        this.calls = [];
+    }
+
+    addBot({ token, botId, accountName, webhookUrl = "" }) {
+        this.bots.set(token, {
+            botId,
+            accountName: accountName || `bot.${botId}`,
+            accountType: "BASIC",
+            canJoinGroups: false,
+        });
+        this.webhooks.set(token, webhookUrl);
+        this.updates.set(token, []);
+    }
+
+    async start() {
+        this.server = http.createServer(async (req, res) => {
+            const chunks = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const body = raw ? JSON.parse(raw) : {};
+            const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(req.url ?? "");
+            if (!match) {
+                res.writeHead(404, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "not found" }));
+                return;
+            }
+            const token = decodeURIComponent(match[1] ?? "");
+            const method = match[2] ?? "";
+            this.calls.push({ method, token, body });
+            const send = (value) => {
+                if (res.destroyed || res.writableEnded) return;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(value));
+            };
+            const bot = this.bots.get(token);
+            if (!bot) {
+                send({ ok: false, error: "invalid token" });
+                return;
+            }
+            if (method === "getMe") {
+                send({
+                    ok: true,
+                    result: {
+                        id: bot.botId,
+                        account_name: bot.accountName,
+                        account_type: bot.accountType,
+                        can_join_groups: bot.canJoinGroups === true,
+                    },
+                });
+                return;
+            }
+            if (method === "getWebhookInfo") {
+                send({ ok: true, result: { url: this.webhooks.get(token) || "" } });
+                return;
+            }
+            if (method === "getUpdates") {
+                const queue = this.updates.get(token);
+                if (queue.length === 0) await new Promise((resolve) => setTimeout(resolve, 20));
+                if (queue.length > 0) send({ ok: true, result: queue.shift() });
+                else send({ ok: true, result: null });
+                return;
+            }
+            send({ ok: true, result: {} });
+        });
+        await new Promise((resolve) => this.server.listen(0, "127.0.0.1", resolve));
+        const address = this.server.address();
+        if (!address || typeof address === "string") throw new Error("fake multi Zalo did not bind");
+        this.url = `http://127.0.0.1:${address.port}`;
+    }
+
+    enqueue(token, update) {
+        const queue = this.updates.get(token);
+        if (!queue) throw new Error("unknown fake bot");
+        queue.push(update);
+    }
+
+    setWebhook(token, url) {
+        this.webhooks.set(token, url);
+    }
+
+    callsFor(method, token) {
+        return this.calls.filter((call) => call.method === method && (token === undefined || call.token === token));
+    }
+
+    tokenUsage() {
+        return {
+            usedA: this.calls.some((call) => call.token === TOKEN_A),
+            usedB: this.calls.some((call) => call.token === TOKEN_B),
+            unexpectedTokenUsed: this.calls.some((call) => call.token !== TOKEN_A && call.token !== TOKEN_B),
+            getMe: this.callsFor("getMe").length,
+            getWebhookInfo: this.callsFor("getWebhookInfo").length,
+            getUpdatesA: this.callsFor("getUpdates", TOKEN_A).length,
+            getUpdatesB: this.callsFor("getUpdates", TOKEN_B).length,
+            setWebhook: this.callsFor("setWebhook").length,
+            deleteWebhook: this.callsFor("deleteWebhook").length,
+            sendMessage: this.callsFor("sendMessage").length,
+        };
+    }
+
+    async close() {
+        if (!this.server) return;
+        this.server.closeAllConnections();
+        await new Promise((resolve) => this.server.close(() => resolve()));
+        this.server = null;
+    }
+}
+
+async function runSdkManifestProbe(sdkPath, result) {
+    const native = createNativeDouble(null, "");
+    const workerCode = `
+const { parentPort } = require("node:worker_threads");
+const sdk = require(${JSON.stringify(sdkPath)});
+const commandKey = "zalo_bot|zalo_bot";
+const tokenA = ${JSON.stringify(TOKEN_A)};
+const tokenB = ${JSON.stringify(TOKEN_B)};
+const dynamicKey = ${JSON.stringify(DYNAMIC_KEY_B)};
+(async () => {
+    await sdk.PreferenceManageUtils.updatePreference({
+        preferenceKey: commandKey,
+        keys: ["bot_token"],
+        value: tokenA,
+        encrypt: true,
+    });
+    await sdk.PreferenceManageUtils.updatePreference({
+        preferenceKey: commandKey,
+        keys: [dynamicKey],
+        value: tokenB,
+        encrypt: true,
+    });
+    const decrypted = await sdk.CommandManageUtils.loadCommandConfig({ commandKey, decrypt: true });
+    const raw = await sdk.CommandManageUtils.loadCommandConfig({ commandKey, decrypt: false });
+    const explicit = await sdk.EncryptUtils.decrypt(raw[dynamicKey]);
+    parentPort.postMessage({
+        type: "probe-result",
+        data: {
+            declaredDecryptedEquals: decrypted.bot_token === tokenA,
+            dynamicKeyPresent: Object.prototype.hasOwnProperty.call(decrypted, dynamicKey),
+            dynamicLoadDecrypted: decrypted[dynamicKey] === tokenB,
+            dynamicStillSealed:
+                typeof decrypted[dynamicKey] === "string" &&
+                decrypted[dynamicKey] !== tokenB &&
+                decrypted[dynamicKey].startsWith("enc2:"),
+            rawDynamicSealed: typeof raw[dynamicKey] === "string" && raw[dynamicKey].startsWith("enc2:"),
+            explicitDecryptEquals: explicit === tokenB,
+            decryptedContainsPlainB: JSON.stringify(decrypted).includes(tokenB),
+        },
+    });
+})().catch((error) => {
+    parentPort.postMessage({ type: "probe-error", message: String(error && error.message ? error.message : error) });
+});
+`;
+    const worker = new Worker(workerCode, { eval: true, workerData: localServerWorkerData() });
+    native.attach(worker);
+    try {
+        result.probe = await new Promise((resolve, reject) => {
+            worker.on("message", (message) => {
+                if (message && message.type === "probe-result") resolve(message.data);
+                if (message && message.type === "probe-error") reject(new Error(message.message));
+            });
+            worker.on("error", reject);
+            worker.on("exit", (code) => {
+                if (code !== 0) reject(new Error(`probe worker exited with ${code}`));
+            });
+        });
+        result.nativeCalls = { ...native.state.calls };
+        result.unexpectedNativeCalls = [...native.state.unexpected];
+        const prefText = fs.readFileSync(preferenceFilePath(), "utf8");
+        const pref = JSON.parse(prefText);
+        result.preference = {
+            containsPlainA: prefText.includes(TOKEN_A),
+            containsPlainB: prefText.includes(TOKEN_B),
+            legacySealed: typeof pref.bot_token === "string" && pref.bot_token.startsWith("enc2:"),
+            dynamicSealed: typeof pref[DYNAMIC_KEY_B] === "string" && pref[DYNAMIC_KEY_B].startsWith("enc2:"),
+            hasLegacy: typeof pref.bot_token === "string",
+            hasDynamic: typeof pref[DYNAMIC_KEY_B] === "string",
+        };
+    } finally {
+        await worker.terminate().catch(() => {});
+    }
+}
+
+async function runWorkerMultiFlow(sdkPath, kvFile, result) {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.SdkMultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.SdkMultiB" });
+    await fake.start();
+    const native = createNativeDouble(kvFile, "");
+    const route = spawnRouteWorker(sdkPath, native, fake.url);
+    try {
+        result.workerContext = await route.ready;
+        const legacy = await route.call("operator", { action: "token", token: TOKEN_A });
+        result.legacyToken = {
+            status: legacy.status,
+            tokenConfigured: legacy.body && legacy.body.tokenConfigured,
+            botId: legacy.body && legacy.body.bot && legacy.body.bot.id,
+            leaksToken: jsonHas(legacy.body, TOKEN_A),
+        };
+        const scoped = await route.call("operator", { action: "token", botId: BOT_B, token: TOKEN_B });
+        result.scopedToken = {
+            status: scoped.status,
+            tokenConfigured: scoped.body && scoped.body.tokenConfigured,
+            botId: scoped.body && scoped.body.bot && scoped.body.bot.id,
+            leaksToken: jsonHas(scoped.body, TOKEN_B),
+        };
+
+        const prefText = fs.readFileSync(preferenceFilePath(), "utf8");
+        const pref = JSON.parse(prefText);
+        result.preferences = {
+            containsPlainA: prefText.includes(TOKEN_A),
+            containsPlainB: prefText.includes(TOKEN_B),
+            legacySealed: typeof pref.bot_token === "string" && pref.bot_token.startsWith("enc2:"),
+            dynamicSealed: typeof pref[DYNAMIC_KEY_B] === "string" && pref[DYNAMIC_KEY_B].startsWith("enc2:"),
+            hasLegacy: typeof pref.bot_token === "string",
+            hasDynamic: typeof pref[DYNAMIC_KEY_B] === "string",
+        };
+        const kvText = fs.existsSync(kvFile) ? fs.readFileSync(kvFile, "utf8") : "{}";
+        result.kv = {
+            containsPlainA: kvText.includes(TOKEN_A),
+            containsPlainB: kvText.includes(TOKEN_B),
+            hasRegistry: typeof JSON.parse(kvText)["zalo_bot:registry"] === "string",
+        };
+
+        const startA = await route.call("operator", { action: "polling/start", botId: BOT_A });
+        const startB = await route.call("operator", { action: "polling/start", botId: BOT_B });
+        result.startA = {
+            status: startA.status,
+            error: startA.body && startA.body.error,
+            running: startA.body && startA.body.polling && startA.body.polling.running,
+        };
+        result.startB = {
+            status: startB.status,
+            error: startB.body && startB.body.error,
+            running: startB.body && startB.body.polling && startB.body.polling.running,
+        };
+        if (startA.status === 200 && startB.status === 200) {
+            await waitFor(
+                () => fake.callsFor("getUpdates", TOKEN_A).length >= 1 && fake.callsFor("getUpdates", TOKEN_B).length >= 1,
+                "both worker multi bots polling",
+            );
+        }
+        result.lockFiles = fs.existsSync(pairingDataDir()) ? fs.readdirSync(pairingDataDir()).sort() : [];
+        result.homeSecrets = {
+            hasPlainA: homeContainsSecret(TOKEN_A),
+            hasPlainB: homeContainsSecret(TOKEN_B),
+        };
+        result.zaloCalls = fake.tokenUsage();
+        result.nativeCalls = { ...native.state.calls };
+        result.unexpectedNativeCalls = [...native.state.unexpected];
+    } finally {
+        await route.worker.terminate().catch(() => {});
+        await fake.close().catch(() => {});
+    }
+}
+
+function summarizeRestoreBody(httpStatus, body) {
+    if (!body) return null;
+    const list = Array.isArray(body.bots) ? body.bots : [];
+    return {
+        status: httpStatus,
+        restored: body.restored,
+        error: body.error,
+        bots: list.map((entry) => ({
+            botId: entry.botId,
+            status: entry.status,
+            restored: entry.body && entry.body.restored,
+            error: entry.body && entry.body.error,
+            running: entry.body && entry.body.status && entry.body.status.polling && entry.body.status.polling.running,
+        })),
+    };
+}
+
+function summarizeStatus(response) {
+    const body = response.body;
+    return {
+        status: response.status,
+        error: body && body.error,
+        tokenConfigured: body && body.tokenConfigured,
+        botId: body && body.bot && body.bot.id,
+        owner: body && body.owner,
+        running: body && body.polling && body.polling.running,
+        processedUpdates: body && body.polling && body.polling.processedUpdates,
+        leaksTokenA: jsonHas(body, TOKEN_A),
+        leaksTokenB: jsonHas(body, TOKEN_B),
+    };
+}
+
+async function runWorkerMultiRestart(sdkPath, kvFile, result) {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.SdkMultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.SdkMultiB" });
+    await fake.start();
+    const native = createNativeDouble(kvFile, "");
+    const route = spawnRouteWorker(sdkPath, native, fake.url);
+    try {
+        result.workerContext = await route.ready;
+        result.ambiguousBefore = summarizeStatus(await route.call("operator", { action: "status" }));
+        result.beforeA = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_A }));
+        result.beforeB = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_B }));
+
+        const restored = await route.call("on_api_server_started", {});
+        result.restore = summarizeRestoreBody(restored.status, restored.body);
+        if (restored.status === 200) {
+            await waitFor(
+                () => fake.callsFor("getUpdates", TOKEN_A).length >= 1 && fake.callsFor("getUpdates", TOKEN_B).length >= 1,
+                "both worker multi bots restored",
+            );
+        }
+        result.afterRestoreA = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_A }));
+        result.afterRestoreB = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_B }));
+        result.lockFilesAfterRestore = fs.existsSync(pairingDataDir()) ? fs.readdirSync(pairingDataDir()).sort() : [];
+        result.homeSecretsAfterRestore = {
+            hasPlainA: homeContainsSecret(TOKEN_A),
+            hasPlainB: homeContainsSecret(TOKEN_B),
+        };
+        result.zaloAfterRestore = fake.tokenUsage();
+
+        const prefBefore = readPreferenceSnapshot() || {};
+        const kvBefore = readKvSnapshot(kvFile);
+        const legacyTokenBefore = prefBefore.bot_token;
+        const legacyStateBefore = kvBefore["zalo_bot:state"];
+        const scopedTokenBefore = prefBefore[DYNAMIC_KEY_B];
+
+        const getUpdatesABeforeDisconnect = fake.callsFor("getUpdates", TOKEN_A).length;
+        const getUpdatesBBeforeDisconnect = fake.callsFor("getUpdates", TOKEN_B).length;
+        const disconnected = await route.call("operator", { action: "disconnect", botId: BOT_B });
+        result.disconnectB = {
+            status: disconnected.status,
+            tokenConfigured: disconnected.body && disconnected.body.tokenConfigured,
+            bot: disconnected.body && disconnected.body.bot,
+            owner: disconnected.body && disconnected.body.owner,
+            running: disconnected.body && disconnected.body.polling && disconnected.body.polling.running,
+            leaksTokenA: jsonHas(disconnected.body, TOKEN_A),
+            leaksTokenB: jsonHas(disconnected.body, TOKEN_B),
+        };
+        const prefAfter = readPreferenceSnapshot() || {};
+        const kvAfter = readKvSnapshot(kvFile);
+        result.afterDisconnect = {
+            legacyTokenPreserved: prefAfter.bot_token === legacyTokenBefore,
+            legacyTokenStillSealed: typeof prefAfter.bot_token === "string" && prefAfter.bot_token.startsWith("enc2:"),
+            scopedTokenRemoved: prefAfter[DYNAMIC_KEY_B] === undefined && scopedTokenBefore !== undefined,
+            legacyStatePreserved: kvAfter["zalo_bot:state"] === legacyStateBefore,
+            preferenceHasPlainA: fs.readFileSync(preferenceFilePath(), "utf8").includes(TOKEN_A),
+            preferenceHasPlainB: fs.readFileSync(preferenceFilePath(), "utf8").includes(TOKEN_B),
+        };
+        result.statusAAfterDisconnect = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_A }));
+
+        fake.enqueue(
+            TOKEN_A,
+            privateText("still alive on legacy bot", "owner-not-paired", "owner-not-paired", "Legacy", "m-multi-after-disconnect"),
+        );
+        await waitFor(async () => {
+            const res = await route.call("operator", { action: "status", botId: BOT_A });
+            return res.body && res.body.polling && res.body.polling.processedUpdates >= 1;
+        }, "legacy bot keeps polling after scoped disconnect");
+        result.lockFilesAfterDisconnect = fs.existsSync(pairingDataDir()) ? fs.readdirSync(pairingDataDir()).sort() : [];
+        result.aContinuesAfterBDisconnect = fake.callsFor("getUpdates", TOKEN_A).length > getUpdatesABeforeDisconnect;
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        result.bStoppedAfterDisconnect = fake.callsFor("getUpdates", TOKEN_B).length === getUpdatesBBeforeDisconnect;
+        result.zaloAfterDisconnect = fake.tokenUsage();
+        result.nativeCalls = { ...native.state.calls };
+        result.unexpectedNativeCalls = [...native.state.unexpected];
+    } finally {
+        await route.worker.terminate().catch(() => {});
+        await fake.close().catch(() => {});
+    }
+}
+
+async function runWorkerMultiMissingKey(sdkPath, kvFile, result) {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.SdkMultiA" });
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.SdkMultiB" });
+    await fake.start();
+    const native = createNativeDouble(kvFile, "");
+    const route = spawnRouteWorker(sdkPath, native, fake.url);
+    try {
+        result.workerContext = await route.ready;
+        result.statusA = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_A }));
+        result.statusB = summarizeStatus(await route.call("operator", { action: "status", botId: BOT_B }));
+        const restored = await route.call("on_api_server_started", {});
+        result.restore = summarizeRestoreBody(restored.status, restored.body);
+        await waitFor(() => fake.callsFor("getUpdates", TOKEN_A).length >= 1, "legacy bot restored when scoped key missing");
+        result.zaloCalls = fake.tokenUsage();
+        result.lockFiles = fs.existsSync(pairingDataDir()) ? fs.readdirSync(pairingDataDir()).sort() : [];
+        result.nativeCalls = { ...native.state.calls };
+        result.unexpectedNativeCalls = [...native.state.unexpected];
+    } finally {
+        await route.worker.terminate().catch(() => {});
+        await fake.close().catch(() => {});
+    }
+}
+
 async function runWorkerRestore(sdkPath, kvFile, result) {
     const fake = new FakeZalo();
     fake.webhookUrl = "https://existing.example.test/hook";
@@ -585,6 +1030,10 @@ async function main() {
         if (mode === "worker-flow") await runWorkerFlow(sdkPath, kvFile, result);
         else if (mode === "worker-restore") await runWorkerRestore(sdkPath, kvFile, result);
         else if (mode === "main-thread") await runMainThread(sdkPath, result);
+        else if (mode === "sdk-probe") await runSdkManifestProbe(sdkPath, result);
+        else if (mode === "multi-flow") await runWorkerMultiFlow(sdkPath, kvFile, result);
+        else if (mode === "multi-restart") await runWorkerMultiRestart(sdkPath, kvFile, result);
+        else if (mode === "multi-missing-key") await runWorkerMultiMissingKey(sdkPath, kvFile, result);
         else throw new Error(`unknown mode: ${mode}`);
     } catch (error) {
         result.error = {
