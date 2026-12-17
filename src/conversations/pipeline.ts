@@ -812,7 +812,7 @@ export class ConversationPipeline {
                 validation.code === "attachment_expired"
                     ? "That attachment has expired. Please resend it."
                     : validation.code === "attachment_rejected"
-                      ? "That attachment could not be secured. Please resend it."
+                      ? this.attachmentRejectionNotice(attachments)
                       : "That attachment is no longer available in this conversation. Please resend it.";
             this.media.purgeExpired();
             await this.persistPluginReply(row, binding, message, validation.code);
@@ -821,6 +821,26 @@ export class ConversationPipeline {
         }
         if (!binding) return { ok: false };
         return { ok: true, binding };
+    }
+
+    private attachmentRejectionNotice(attachments: StoredAttachment[]): string {
+        const reason = attachments.find((item) => item.state === "rejected")?.errorCode ?? null;
+        const limits = this.media?.limits();
+        if (reason === "too_many_pages" && limits) {
+            return `That PDF exceeds the ${limits.maxPages}-page limit. Please resend a smaller file.`;
+        }
+        if (reason === "too_large" && limits) {
+            const fmt = (bytes: number) =>
+                bytes >= 1024 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+            return `That attachment exceeds the size limit (${fmt(limits.imageBytes)} for images, ${fmt(limits.documentBytes)} for PDFs). Please resend a smaller file.`;
+        }
+        if (reason === "too_many_pixels") {
+            return "That image resolution is too high. Please resend a smaller image.";
+        }
+        if (reason === "unsupported_type") {
+            return "That file type is not supported (PNG, JPEG, WebP, or PDF only). Please resend a supported file.";
+        }
+        return "That attachment could not be secured. Please resend it.";
     }
 
     private async askAttachmentChoice(
@@ -1297,6 +1317,11 @@ export class ConversationPipeline {
             }
             const resolved = resolveNewTimeReply(text, this.now(), this.timeZone);
             if (!resolved || resolved.overdue) {
+                if (row.createdAt < pending.createdAt) {
+                    this.store.finishInbox(row.seq, "delivered", null, this.now());
+                    this.log("info", "overdue_request_reask_suppressed", { botId: row.botId });
+                    return;
+                }
                 this.saveNoticeReply(row, pending, overdueNotice());
                 this.log("info", "overdue_request_reasked", { botId: row.botId });
                 return;

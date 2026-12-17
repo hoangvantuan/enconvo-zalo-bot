@@ -634,6 +634,111 @@ test("interprets 23:55 tomorrow 08:00 in the original zone and asks for a new ti
     }
 });
 
+test("does not flag a live message referencing an already-past time as overdue", async () => {
+    const sentAt = Date.UTC(2026, 11, 17, 6, 50, 4); // 13:50:04+07:00
+    const clock = { value: Date.UTC(2026, 11, 17, 6, 50, 40) }; // 13:50:40+07:00
+    const set = await createSet({ clock, timeZone: TIME_ZONE });
+    try {
+        await pairAndBind(set, {
+            botId: BOT_A,
+            token: TOKEN_A,
+            ownerId: OWNER_A,
+            chatId: CHAT_A,
+            projectId: "proj-alpha",
+        });
+        const callMessages: string[] = [];
+        set.host.script = (route, params) => {
+            if (route === "agent/call") {
+                callMessages.push(String(params.message ?? ""));
+                return { sessionId: params.sessionId, agent: AGENT, status: "done", answer: "PAST-TIME-OK" };
+            }
+            return undefined;
+        };
+        const update = privateText("Hôm nay lúc 09:00 đã họp xong rồi", OWNER_A, CHAT_A, "Owner A", "m-past-live");
+        update.message.date = sentAt;
+        set.fake.enqueue(TOKEN_A, update);
+        await waitFor(() => sentTexts(set.fake, TOKEN_A).some((t) => t.includes("PAST-TIME-OK")), "normal reply");
+        assert.equal(callMessages.length, 1);
+        assert.equal(sentTexts(set.fake, TOKEN_A).some((t) => /new time/i.test(t)), false);
+    } finally {
+        await set.stop();
+    }
+});
+
+test("suppresses duplicate overdue re-ask notices for burst messages queued before the prompt", async () => {
+    const eventAt = Date.UTC(2026, 11, 15, 16, 55); // 23:55+07:00
+    const processedAt = Date.UTC(2026, 11, 16, 1, 15); // 08:15+07:00
+    const clock = { value: eventAt };
+    const set = await createSet({ clock, timeZone: TIME_ZONE });
+    try {
+        await pairAndBind(set, {
+            botId: BOT_A,
+            token: TOKEN_A,
+            ownerId: OWNER_A,
+            chatId: CHAT_A,
+            projectId: "proj-alpha",
+        });
+        const convStatus = async () =>
+            (await set.harness.call({ action: "status", botId: BOT_A })).body.conversation ?? {};
+        let releaseFirst!: () => void;
+        const firstGate = new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+        });
+        let firstStarted = false;
+        set.host.script = async (route, params) => {
+            if (route === "agent/call") {
+                firstStarted = true;
+                await firstGate;
+                return { sessionId: params.sessionId, agent: AGENT, status: "done", answer: "FIRST-DONE" };
+            }
+            return undefined;
+        };
+        const mFirst = privateText("Start first turn", OWNER_A, CHAT_A, "Owner A", "m-burst-first");
+        mFirst.message.date = eventAt;
+        set.fake.enqueue(TOKEN_A, mFirst);
+        await waitFor(() => firstStarted, "first turn started");
+
+        const mOrigin = privateText("Schedule the report for tomorrow at 08:00", OWNER_A, CHAT_A, "Owner A", "m-burst-origin");
+        mOrigin.message.date = eventAt;
+        set.fake.enqueue(TOKEN_A, mOrigin);
+        for (let i = 1; i <= 3; i += 1) {
+            const chunk = privateText(`Trailing chunk ${i} without a time`, OWNER_A, CHAT_A, "Owner A", `m-burst-tail-${i}`);
+            chunk.message.date = eventAt;
+            set.fake.enqueue(TOKEN_A, chunk);
+        }
+        await waitFor(
+            async () => (await convStatus()).accepted === 5,
+            "all burst messages accepted while first turn busy",
+        );
+
+        clock.value = processedAt;
+        releaseFirst();
+        await waitFor(
+            () => sentTexts(set.fake, TOKEN_A).some((t) => /new time/i.test(t)),
+            "single overdue prompt sent",
+        );
+        await waitFor(
+            async () => (await convStatus()).delivered === 4,
+            "first turn and 3 burst chunks settled",
+        );
+        const promptsAfterBurst = sentTexts(set.fake, TOKEN_A).filter((t) => /new time/i.test(t));
+        assert.equal(promptsAfterBurst.length, 1);
+        assert.equal((await convStatus()).accounting?.balanced, true);
+
+        // A reply arriving AFTER the prompt without a time still re-asks once.
+        clock.value = processedAt + 60_000;
+        const mAfter = privateText("still no time here", OWNER_A, CHAT_A, "Owner A", "m-burst-after");
+        mAfter.message.date = processedAt + 60_000;
+        set.fake.enqueue(TOKEN_A, mAfter);
+        await waitFor(
+            () => sentTexts(set.fake, TOKEN_A).filter((t) => /new time/i.test(t)).length === 2,
+            "post-prompt invalid reply re-asks once",
+        );
+    } finally {
+        await set.stop();
+    }
+});
+
 test("bounds question content, excludes secrets and raw output, pauses on unsafe context pressure, and recovers with /new", async () => {
     const clock = { value: Date.now() };
     const set = await createSet({ clock });

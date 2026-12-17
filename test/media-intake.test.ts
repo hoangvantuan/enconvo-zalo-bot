@@ -351,9 +351,13 @@ test("rejects unsafe redirects, private networks, malformed types, encrypted PDF
         assert.equal(transport.requests.includes("https://internal.example.test/a.png"), false);
         assert.equal(transport.requests.includes("https://127.0.0.1/private.png"), false);
         await waitFor(async () => fake.callsFor("sendMessage", TOKEN_A).length === events.length, "resend notices");
-        for (const text of sentTexts(fake)) {
+        const replies = sentTexts(fake);
+        for (const text of replies) {
             assert.match(text, /resend/i);
         }
+        assert.equal(replies.some((text) => /page limit/i.test(text)), true, "expected page limit notice");
+        assert.equal(replies.some((text) => /size limit/i.test(text)), true, "expected size limit notice");
+        assert.equal(replies.some((text) => /not supported/i.test(text)), true, "expected unsupported type notice");
         const rejectedLogs = JSON.stringify(harness.logs);
         for (const event of events) {
             const raw = (event as any).message;

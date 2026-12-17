@@ -336,7 +336,7 @@ export function resolveRequestedEventTime(
     const day = addLocalDays(local, dayOffset);
     const targetAt = zonedToUtc(day.year, day.month, day.day, clock.hour, clock.minute, timeZone);
     if (targetAt === null) return null;
-    return { targetAt, overdue: targetAt <= now };
+    return { targetAt, overdue: targetAt > reference && targetAt <= now };
 }
 
 export function resolveNewTimeReply(
