@@ -418,6 +418,10 @@ export class SqliteConversationStore {
         addOutboxColumn("media_cipher_file", "TEXT");
         addOutboxColumn("media_size", "INTEGER");
         addOutboxColumn("media_sha256", "TEXT");
+        const mediaContextColumns = db.prepare("PRAGMA table_info(chat_media_context)").all() as Array<{ name: string }>;
+        if (!mediaContextColumns.some((column) => column.name === "awaiting_task")) {
+            db.exec("ALTER TABLE chat_media_context ADD COLUMN awaiting_task INTEGER NOT NULL DEFAULT 0");
+        }
         this.database = db;
         return db;
     }
@@ -1799,18 +1803,20 @@ export class SqliteConversationStore {
             attachmentRefs: string[];
             bindingRevision: number;
             bindingGeneration: number;
+            awaitingTask?: boolean;
             now: number;
         },
     ): void {
         this.db
             .prepare(
                 `INSERT INTO chat_media_context (
-                    bot_id, chat_id, attachment_refs_json, binding_revision, binding_generation, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?)
+                    bot_id, chat_id, attachment_refs_json, binding_revision, binding_generation, awaiting_task, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(bot_id, chat_id) DO UPDATE SET
                     attachment_refs_json = excluded.attachment_refs_json,
                     binding_revision = excluded.binding_revision,
                     binding_generation = excluded.binding_generation,
+                    awaiting_task = excluded.awaiting_task,
                     updated_at = excluded.updated_at`,
             )
             .run(
@@ -1819,11 +1825,15 @@ export class SqliteConversationStore {
                 JSON.stringify(input.attachmentRefs.slice(0, 5)),
                 input.bindingRevision,
                 input.bindingGeneration,
+                input.awaitingTask ? 1 : 0,
                 input.now,
             );
     }
 
-    getChatMediaContext(botId: string, chatId: string): { attachmentRefs: string[]; bindingRevision: number; bindingGeneration: number } | null {
+    getChatMediaContext(
+        botId: string,
+        chatId: string,
+    ): { attachmentRefs: string[]; bindingRevision: number; bindingGeneration: number; awaitingTask: boolean } | null {
         if (!this.exists()) return null;
         const row = this.db
             .prepare("SELECT * FROM chat_media_context WHERE bot_id = ? AND chat_id = ?")
@@ -1840,6 +1850,7 @@ export class SqliteConversationStore {
             attachmentRefs: refs,
             bindingRevision: Number(row.binding_revision),
             bindingGeneration: Number(row.binding_generation),
+            awaitingTask: Number(row.awaiting_task ?? 0) === 1,
         };
     }
 

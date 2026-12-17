@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -176,13 +177,108 @@ function nativeSdk(): EnconvoNativeApi {
     return native;
 }
 
+const STAGING_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+function pruneStaleStagedFiles(root: string, nowMs: number, maxAgeMs: number): void {
+    if (!fs.existsSync(root)) return;
+    const walk = (dir: string): void => {
+        let entries: fs.Dirent[];
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(full);
+                try {
+                    if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+                } catch {
+                    void 0;
+                }
+                continue;
+            }
+            try {
+                const stat = fs.statSync(full);
+                if (nowMs - stat.mtimeMs > maxAgeMs) fs.unlinkSync(full);
+            } catch {
+                void 0;
+            }
+        }
+    };
+    walk(root);
+}
+
+/**
+ * Stages decrypted attachments under a private per-(bot, session) directory
+ * (0700 dirs, 0600 files) and returns absolute file paths for Enconvo's
+ * agent/call `context_files` parameter.
+ */
+export function createFileStagingContextHost(
+    stagingRoot: string,
+    retentionMs = STAGING_RETENTION_MS,
+): import("../conversations/media.ts").MediaContextHost {
+    pruneStaleStagedFiles(stagingRoot, Date.now(), retentionMs);
+    const scopeSegment = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
+    const safeFileName = (raw: string, fallback: string) => {
+        const base = path.posix.basename(raw.replace(/\\/g, "/"));
+        const cleaned = base.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "_").replace(/^\.+/, "_").trim().slice(0, 120);
+        return cleaned.length > 0 ? cleaned : fallback;
+    };
+    return {
+        async stageContextFiles(input) {
+            try {
+                const dir = path.join(stagingRoot, scopeSegment(input.botId), scopeSegment(input.sessionId));
+                fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+                const contextFiles = [];
+                for (const file of input.files) {
+                    const ext =
+                        file.mimeType === "image/jpeg"
+                            ? "jpg"
+                            : file.mimeType === "image/png"
+                              ? "png"
+                              : file.mimeType === "image/webp"
+                                ? "webp"
+                                : "pdf";
+                    const fallback = `${file.kind === "image" ? "image" : "document"}.${ext}`;
+                    const name = safeFileName(file.fileName, fallback);
+                    const prefix = createHash("sha256").update(file.attachmentRef).digest("hex").slice(0, 12);
+                    const dest = path.join(dir, `${prefix}-${name}`);
+                    fs.writeFileSync(dest, file.bytes, { mode: 0o600 });
+                    try {
+                        fs.chmodSync(dest, 0o600);
+                    } catch {
+                        void 0;
+                    }
+                    contextFiles.push({
+                        reference: dest,
+                        name,
+                        kind: file.kind,
+                        mimeType: file.mimeType,
+                        sizeBytes: file.bytes.byteLength,
+                    });
+                }
+                return { ok: true, contextFiles };
+            } catch {
+                return { ok: false, code: "context_staging_unavailable" };
+            }
+        },
+    };
+}
+
 async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
     requireEnconvoWorkerContext();
+    const dataDir = resolveZaloBotPairingDataDir();
+    const stagingRoot = path.join(path.dirname(dataDir), "staging");
     return createZaloBotPluginRuntime({
         native: nativeSdk(),
         zaloBaseUrl: DEFAULT_ZALO_BOT_BASE_URL,
-        dataDir: resolveZaloBotPairingDataDir(),
+        dataDir,
         host: createWorkerHostClient(),
+        media: {
+            contextHost: createFileStagingContextHost(stagingRoot),
+        },
     });
 }
 

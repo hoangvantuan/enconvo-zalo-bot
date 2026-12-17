@@ -919,6 +919,7 @@ export class ConversationPipeline {
                     chatId: row.chatId,
                     attachmentRefs: refs,
                     binding,
+                    awaitingTask: true,
                 });
                 await this.persistPluginReply(row, binding, "What would you like me to do with this attachment?");
                 this.log("info", "attachment_task_requested", { botId: row.botId });
@@ -1010,6 +1011,7 @@ export class ConversationPipeline {
                     chatId: row.chatId,
                     attachmentRefs: selectedAttachments.map((entry) => entry.attachmentRef),
                     binding,
+                    awaitingTask: false,
                 });
             }
         }
@@ -1231,6 +1233,7 @@ export class ConversationPipeline {
             chatId: row.chatId,
             attachmentRefs: [selected.attachmentRef],
             binding,
+            awaitingTask: resolution.remainingText.trim().length === 0,
         });
         this.store.clearPendingQuestions(row.botId, row.chatId, now, "resolved");
         this.store.finishAwaitingOrigin(pending.originSeq, now);

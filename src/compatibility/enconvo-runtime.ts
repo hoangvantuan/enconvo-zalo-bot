@@ -15,7 +15,20 @@ export function createWorkerHostClient(localApi?: LocalApiFn): HostClient {
             NativeAPI.localApi(route, params as Parameters<typeof NativeAPI.localApi>[1]) as Promise<Response>);
     return {
         async call<T = unknown>(route: string, params: Record<string, unknown> = {}): Promise<T> {
-            const response = await callLocalApi(route, params ?? {});
+            let outboundParams: Record<string, unknown> = params ?? {};
+            if (route === "agent/call" && Array.isArray(outboundParams.context_files)) {
+                const normalizedFiles = outboundParams.context_files
+                    .map((entry) => {
+                        if (typeof entry === "string") return entry;
+                        if (entry && typeof entry === "object" && typeof (entry as { reference?: unknown }).reference === "string") {
+                            return (entry as { reference: string }).reference;
+                        }
+                        return null;
+                    })
+                    .filter((entry): entry is string => entry !== null && entry.length > 0);
+                outboundParams = { ...outboundParams, context_files: normalizedFiles };
+            }
+            const response = await callLocalApi(route, outboundParams);
             const contentType = response.headers?.get?.("content-type") ?? "";
             let body: unknown;
             if (contentType.includes("application/json")) {

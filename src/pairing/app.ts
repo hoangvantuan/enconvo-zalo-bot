@@ -824,7 +824,14 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
             id: chat.id,
             type: typeof chat.chat_type === "string" ? chat.chat_type : "",
         },
-        text: typeof message.text === "string" ? message.text : null,
+        text:
+            typeof message.text === "string" && message.text.length > 0
+                ? message.text
+                : typeof message.caption === "string"
+                  ? message.caption
+                  : typeof message.text === "string"
+                    ? message.text
+                    : null,
         ...(media ? { media } : {}),
         ...(mentions ? { mentions } : {}),
         ...(replyTo ? { replyTo } : {}),
@@ -993,6 +1000,7 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
     if (raw.event_name === "message.text.received" && typeof message.text !== "string") return null;
     if (message.text !== undefined && typeof message.text !== "string") return null;
     if (typeof message.text === "string" && message.text.length > 200_000) return null;
+    if (message.caption !== undefined && (typeof message.caption !== "string" || message.caption.length > 200_000)) return null;
     if (message.photo_url !== undefined && (typeof message.photo_url !== "string" || message.photo_url.length > 4096)) return null;
     if (message.file_url !== undefined && (typeof message.file_url !== "string" || message.file_url.length > 4096)) return null;
     if (message.file_name !== undefined && (typeof message.file_name !== "string" || message.file_name.length > 512)) return null;
