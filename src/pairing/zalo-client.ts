@@ -21,12 +21,14 @@ export interface SetWebhookResult {
 export class ZaloApiError extends Error {
     readonly code: string;
     readonly safeDetail: string;
+    readonly errorCode?: number;
 
-    constructor(code: string, safeDetail: string) {
+    constructor(code: string, safeDetail: string, errorCode?: number) {
         super(`${code}: ${safeDetail}`);
         this.name = "ZaloApiError";
         this.code = code;
         this.safeDetail = safeDetail;
+        if (errorCode !== undefined) this.errorCode = errorCode;
     }
 }
 
@@ -62,7 +64,15 @@ export class ZaloBotApi {
     }
 
     async getWebhookInfo(token: string, signal?: AbortSignal): Promise<WebhookInfo> {
-        const result = await this.call(token, "getWebhookInfo", {}, signal, this.requestTimeoutMs);
+        let result: unknown;
+        try {
+            result = await this.call(token, "getWebhookInfo", {}, signal, this.requestTimeoutMs);
+        } catch (error) {
+            if (error instanceof ZaloApiError && error.code === "api_error" && error.errorCode === 404) {
+                return { url: "", updatedAt: null };
+            }
+            throw error;
+        }
         if (!isRecord(result) || typeof result.url !== "string") {
             throw new ZaloApiError("invalid_response", "getWebhookInfo did not return a webhook url");
         }
@@ -140,7 +150,15 @@ export class ZaloBotApi {
         const timeoutPromise = AbortSignal.timeout((timeoutSeconds + 5) * 1000);
         const combined = signal ? AbortSignal.any([signal, timeoutPromise]) : timeoutPromise;
         // A caller-supplied stop signal aborts the HTTP request immediately.
-        const result = await this.call(token, "getUpdates", { timeout: timeoutSeconds }, combined, undefined);
+        let result: unknown;
+        try {
+            result = await this.call(token, "getUpdates", { timeout: timeoutSeconds }, combined, undefined);
+        } catch (error) {
+            if (error instanceof ZaloApiError && error.code === "api_error" && error.errorCode === 408) {
+                return null;
+            }
+            throw error;
+        }
         if (result === null || result === undefined) return null;
         if (Array.isArray(result)) return result;
         return result;
@@ -194,7 +212,9 @@ export class ZaloBotApi {
             const detail = isRecord(payload)
                 ? String(payload.error ?? payload.message ?? payload.description ?? "Zalo API refused the request")
                 : "Zalo API returned an invalid response";
-            throw new ZaloApiError("api_error", redact(detail, token).slice(0, 200));
+            const errorCode =
+                isRecord(payload) && typeof payload.error_code === "number" ? payload.error_code : undefined;
+            throw new ZaloApiError("api_error", redact(detail, token).slice(0, 200), errorCode);
         }
         return payload.result;
     }
