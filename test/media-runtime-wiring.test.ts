@@ -46,7 +46,13 @@ function makeHost(): FakeEnconvoHost {
     });
 }
 
-async function setupHarness(dataDir: string, host: FakeEnconvoHost, transport: FakeMediaTransport, fake: FakeMultiZalo) {
+async function setupHarness(
+    dataDir: string,
+    host: FakeEnconvoHost,
+    transport: FakeMediaTransport,
+    fake: FakeMultiZalo,
+    mediaOverrides: Partial<NonNullable<Parameters<typeof startMultiHarness>[0]["media"]>> = {},
+) {
     const enconvo = new FakeEnconvoNative();
     const harness = await startMultiHarness({
         fake,
@@ -58,6 +64,7 @@ async function setupHarness(dataDir: string, host: FakeEnconvoHost, transport: F
             resolveHost: (hostname) => transport.resolveHost(hostname),
             contextHost: createFileStagingContextHost(path.join(dataDir, "staging")),
             // Intentionally omit interpreter: Enconvo host reads staged context_files directly.
+            ...mediaOverrides,
         },
     });
     assert.equal((await harness.call({ action: "token", botId: BOT_A, token: TOKEN_A })).status, 200);
@@ -199,4 +206,120 @@ test("createWorkerHostClient maps StagedContextFile entries to string paths for 
     });
     assert.equal(seenRoute, "agent/call");
     assert.deepEqual(seenParams?.context_files, ["/tmp/a.jpg", "/tmp/b.pdf"]);
+});
+
+test("retries transient non-image HTTP 200 on pasted image until JPEG is ready and logs redacted diagnostics", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.Retry" });
+    await fake.start();
+    const host = makeHost();
+    const transport = new FakeMediaTransport();
+    const imgUrl = "https://files.example.test/pasted-secret-token";
+    const imageData = jpegBytes(387, 159);
+    let attempts = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url !== imgUrl) return new Response("not found", { status: 404 });
+        attempts += 1;
+        if (attempts === 1) {
+            return new Response("not ready yet", {
+                status: 200,
+                headers: { "content-type": "text/html; charset=utf-8" },
+            });
+        }
+        return new Response(Buffer.from(imageData), {
+            status: 200,
+            headers: { "content-type": "image/jpeg" },
+        });
+    };
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-media-retry-"));
+    let harness: MultiHarness | null = null;
+    try {
+        harness = await setupHarness(dataDir, host, transport, fake, {
+            fetchImpl,
+            retryDelaysMs: [10, 20],
+        });
+        const event = privateMediaEvent({
+            text: "",
+            fromId: OWNER_A,
+            chatId: CHAT_A,
+            messageId: "m-img-retry",
+            kind: "image",
+            url: imgUrl,
+            fileName: "",
+        });
+        delete (event as any).message.file_name;
+        fake.enqueue(TOKEN_A, event);
+        await waitFor(
+            () => fake.callsFor("sendMessage", TOKEN_A).some((c) => /What would you like me to do/i.test(String(c.body.text))),
+            "secures after retry and asks for task",
+        );
+        assert.equal(attempts, 2);
+        const retryLog = harness.logs.find((entry) => entry.event === "media_download_retry");
+        assert.ok(retryLog, "expected media_download_retry log");
+        assert.equal(retryLog.fields?.httpStatus, 200);
+        assert.equal(retryLog.fields?.contentType, "text/html");
+        assert.equal(retryLog.fields?.byteLength, 13);
+        assert.equal(retryLog.fields?.attempt, 1);
+        assert.equal(typeof retryLog.fields?.magicHex, "string");
+        assert.equal((retryLog.fields?.magicHex as string).length, 24);
+        assert.equal(JSON.stringify(harness.logs).includes("pasted-secret-token"), false);
+        assert.equal(JSON.stringify(harness.logs).includes("not ready yet"), false);
+    } finally {
+        if (harness) await harness.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test("rejects persistently unsupported image after exhausting retries with redacted diagnostics", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.RetryFail" });
+    await fake.start();
+    const host = makeHost();
+    const transport = new FakeMediaTransport();
+    const imgUrl = "https://files.example.test/still-gif-secret";
+    let attempts = 0;
+    const fetchImpl: typeof fetch = async () => {
+        attempts += 1;
+        return new Response(Buffer.from("GIF89a\x01\x00\x01\x00"), {
+            status: 200,
+            headers: { "content-type": "image/gif" },
+        });
+    };
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-media-retry-fail-"));
+    let harness: MultiHarness | null = null;
+    try {
+        harness = await setupHarness(dataDir, host, transport, fake, {
+            fetchImpl,
+            retryDelaysMs: [10, 10],
+        });
+        fake.enqueue(
+            TOKEN_A,
+            privateMediaEvent({
+                text: "",
+                fromId: OWNER_A,
+                chatId: CHAT_A,
+                messageId: "m-img-gif",
+                kind: "image",
+                url: imgUrl,
+                fileName: "",
+            }),
+        );
+        await waitFor(
+            () => fake.callsFor("sendMessage", TOKEN_A).some((c) => /not supported/i.test(String(c.body.text))),
+            "sends unsupported notice after retries",
+        );
+        assert.equal(attempts, 3);
+        const rejectedLog = harness.logs.find((entry) => entry.event === "media_rejected");
+        assert.ok(rejectedLog, "expected media_rejected log");
+        assert.equal(rejectedLog.fields?.code, "unsupported_type");
+        assert.equal(rejectedLog.fields?.contentType, "image/gif");
+        assert.equal(rejectedLog.fields?.magicHex, "47494638396101000100");
+        assert.equal(JSON.stringify(harness.logs).includes("still-gif-secret"), false);
+    } finally {
+        if (harness) await harness.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
 });

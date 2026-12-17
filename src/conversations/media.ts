@@ -91,6 +91,8 @@ export interface MediaContextHost {
     }): Promise<{ ok: true; contextFiles: StagedContextFile[] } | { ok: false; code: string }>;
 }
 
+export const DEFAULT_MEDIA_RETRY_DELAYS_MS: readonly number[] = Object.freeze([400, 1200, 2400]);
+
 export interface ZaloBotMediaOptions {
     limits?: Partial<MediaLimits>;
     fetchImpl?: typeof fetch;
@@ -98,6 +100,7 @@ export interface ZaloBotMediaOptions {
     interpreter?: MediaInterpreter;
     contextHost?: MediaContextHost;
     defaultRetentionMs?: number;
+    retryDelaysMs?: readonly number[];
 }
 
 export interface ResolvedMediaOptions {
@@ -107,6 +110,7 @@ export interface ResolvedMediaOptions {
     interpreter: MediaInterpreter | null;
     contextHost: MediaContextHost | null;
     defaultRetentionMs: number;
+    retryDelaysMs: readonly number[];
 }
 
 export function resolveMediaOptions(options: ZaloBotMediaOptions = {}): ResolvedMediaOptions {
@@ -116,6 +120,9 @@ export function resolveMediaOptions(options: ZaloBotMediaOptions = {}): Resolved
     };
     limits.imageBytes = Math.max(1, Math.min(limits.imageBytes, DEFAULT_MEDIA_LIMITS.imageBytes));
     limits.documentBytes = Math.max(1, Math.min(limits.documentBytes, DEFAULT_MEDIA_LIMITS.documentBytes));
+    const retryDelaysMs = Array.isArray(options.retryDelaysMs)
+        ? options.retryDelaysMs.filter((ms) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0).slice(0, 5)
+        : DEFAULT_MEDIA_RETRY_DELAYS_MS;
     return {
         limits,
         fetchImpl: options.fetchImpl ?? fetch,
@@ -126,6 +133,7 @@ export function resolveMediaOptions(options: ZaloBotMediaOptions = {}): Resolved
             typeof options.defaultRetentionMs === "number" && options.defaultRetentionMs > 0
                 ? options.defaultRetentionMs
                 : DEFAULT_RETENTION_MS,
+        retryDelaysMs,
     };
 }
 
@@ -237,6 +245,14 @@ export async function validateMediaUrl(
     return { ok: true, url };
 }
 
+export interface MediaRejectionDiagnostics {
+    httpStatus?: number;
+    contentType?: string | null;
+    contentEncoding?: string | null;
+    byteLength?: number;
+    magicHex?: string;
+}
+
 export type MediaDownloadResult =
     | {
           ok: true;
@@ -249,7 +265,7 @@ export type MediaDownloadResult =
           pages: number | null;
           sha256: string;
       }
-    | { ok: false; code: string };
+    | { ok: false; code: string; diagnostics?: MediaRejectionDiagnostics };
 
 export type InspectedMedia =
     | {
@@ -501,7 +517,27 @@ export async function downloadMediaSource(input: {
             offset += chunk.byteLength;
         }
         const inspected = inspectMediaBytes(bytes, limits);
-        if (!inspected.ok) return inspected;
+        if (!inspected.ok) {
+            if (inspected.code === "unsupported_type") {
+                const rawType = response.headers.get("content-type");
+                const contentType = rawType ? rawType.split(";")[0]!.trim().toLowerCase().slice(0, 64) || null : null;
+                const rawEncoding = response.headers.get("content-encoding");
+                const contentEncoding = rawEncoding ? rawEncoding.trim().toLowerCase().slice(0, 32) || null : null;
+                const magicHex = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 12)).toString("hex");
+                return {
+                    ok: false,
+                    code: inspected.code,
+                    diagnostics: {
+                        httpStatus: response.status,
+                        contentType,
+                        ...(contentEncoding ? { contentEncoding } : {}),
+                        byteLength: bytes.byteLength,
+                        magicHex,
+                    },
+                };
+            }
+            return inspected;
+        }
         if (input.expectedKind === "image" && inspected.kind !== "image") {
             return { ok: false, code: "type_mismatch" };
         }

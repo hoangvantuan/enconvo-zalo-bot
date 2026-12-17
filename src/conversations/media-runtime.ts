@@ -55,6 +55,8 @@ export class ConversationMedia {
     private downloadScheduled = false;
     private downloadRunning = false;
     private expiryTimer: NodeJS.Timeout | null = null;
+    private retryTimer: NodeJS.Timeout | null = null;
+    private retryCancel: (() => void) | null = null;
     private stopping = false;
 
     constructor(input: ConversationMediaOptions) {
@@ -80,6 +82,15 @@ export class ConversationMedia {
         if (this.expiryTimer) {
             clearTimeout(this.expiryTimer);
             this.expiryTimer = null;
+        }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        if (this.retryCancel) {
+            const cancel = this.retryCancel;
+            this.retryCancel = null;
+            cancel();
         }
     }
 
@@ -160,6 +171,21 @@ export class ConversationMedia {
         }
     }
 
+    private waitRetry(delayMs: number): Promise<boolean> {
+        if (this.stopping) return Promise.resolve(false);
+        if (delayMs <= 0) return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+            const finish = (proceed: boolean) => {
+                this.retryTimer = null;
+                this.retryCancel = null;
+                resolve(proceed);
+            };
+            this.retryCancel = () => finish(false);
+            this.retryTimer = setTimeout(() => finish(!this.stopping), delayMs);
+            this.retryTimer.unref?.();
+        });
+    }
+
     private async processDownload(job: StoredAttachment): Promise<void> {
         let url: string;
         try {
@@ -168,16 +194,52 @@ export class ConversationMedia {
             this.store.markAttachmentRejected(job.attachmentRef, "unsafe_source", this.now());
             return;
         }
-        const result = await downloadMediaSource({
+        const expectedKind = job.eventKind === "message.image.received" ? "image" : "file";
+        const delays = this.options.retryDelaysMs;
+        let result = await downloadMediaSource({
             url,
-            expectedKind: job.eventKind === "message.image.received" ? "image" : "file",
+            expectedKind,
             resolveHost: this.options.resolveHost,
             fetchImpl: this.options.fetchImpl,
             limits: this.options.limits,
         });
+        for (let attempt = 0; !result.ok && attempt < delays.length; attempt += 1) {
+            const transient =
+                result.code === "unsupported_type" &&
+                (expectedKind === "image" || result.diagnostics?.byteLength === 0);
+            if (!transient) break;
+            if (this.stopping) return;
+            if (job.expiresAt <= this.now()) {
+                this.store.markAttachmentRejected(job.attachmentRef, "attachment_expired", this.now());
+                return;
+            }
+            this.log("info", "media_download_retry", {
+                botId: job.botId,
+                code: result.code,
+                attempt: attempt + 1,
+                ...(result.diagnostics ?? {}),
+            });
+            const proceed = await this.waitRetry(delays[attempt]!);
+            if (!proceed || this.stopping) return;
+            if (job.expiresAt <= this.now()) {
+                this.store.markAttachmentRejected(job.attachmentRef, "attachment_expired", this.now());
+                return;
+            }
+            result = await downloadMediaSource({
+                url,
+                expectedKind,
+                resolveHost: this.options.resolveHost,
+                fetchImpl: this.options.fetchImpl,
+                limits: this.options.limits,
+            });
+        }
         if (!result.ok) {
             this.store.markAttachmentRejected(job.attachmentRef, result.code, this.now());
-            this.log("warn", "media_rejected", { botId: job.botId, code: result.code });
+            this.log("warn", "media_rejected", {
+                botId: job.botId,
+                code: result.code,
+                ...(result.diagnostics ?? {}),
+            });
             return;
         }
         let cipherFile: string;
