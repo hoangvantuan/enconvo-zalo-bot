@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync as DatabaseSyncInstance } from "node:sqlite";
+
+// `enconvo plugin build` strips the `node:` prefix from static imports, and Node
+// resolves `sqlite` only as `node:sqlite`. Load it at runtime so the bundle keeps
+// the prefix (see test/build-safety.test.ts).
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+type DatabaseSync = DatabaseSyncInstance;
 
 import type {
     PendingFollowupInput,
