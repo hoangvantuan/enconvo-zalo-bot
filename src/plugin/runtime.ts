@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
@@ -69,6 +70,7 @@ export interface ZaloBotPluginRuntime {
 type RuntimeSlot = {
     runtime?: ZaloBotPluginRuntime | null;
     pending?: Promise<ZaloBotPluginRuntime>;
+    stamp?: string;
 };
 
 function runtimeSlot(): RuntimeSlot {
@@ -141,6 +143,7 @@ export function setZaloBotPluginRuntime(runtime: ZaloBotPluginRuntime | null): v
     const slot = runtimeSlot();
     slot.runtime = runtime;
     slot.pending = undefined;
+    slot.stamp = undefined;
 }
 
 function requireEnconvoWorkerContext(): void {
@@ -183,13 +186,36 @@ async function createDefaultRuntime(): Promise<ZaloBotPluginRuntime> {
     });
 }
 
+function readBundleStamp(): string | undefined {
+    try {
+        const dir =
+            typeof __filename === "string" && __filename.length > 0
+                ? path.dirname(__filename)
+                : path.join(os.homedir(), ".config", "enconvo", "extension", "zalo_bot");
+        const stat = fs.statSync(path.join(dir, "operator.js"));
+        return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+        return undefined;
+    }
+}
+
 /** Returns the runtime shared by the plugin's private Local API routes. */
 export async function getZaloBotPluginRuntime(): Promise<ZaloBotPluginRuntime> {
     const slot = runtimeSlot();
     if (slot.runtime) return slot.runtime;
-    if (!slot.pending) {
-        slot.pending = createDefaultRuntime().catch((error) => {
+    const stamp = readBundleStamp();
+    const stale = Boolean(slot.pending && stamp && slot.stamp !== stamp);
+    if (!slot.pending || stale) {
+        const previous = stale ? slot.pending : undefined;
+        slot.stamp = stamp;
+        slot.pending = (async () => {
+            if (previous) {
+                await previous.then((runtime) => runtime.close({ abandonInFlight: true })).catch(() => {});
+            }
+            return createDefaultRuntime();
+        })().catch((error) => {
             if (slot.pending) slot.pending = undefined;
+            slot.stamp = undefined;
             throw error;
         });
     }
