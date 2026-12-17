@@ -68,3 +68,63 @@ test("getUpdates still throws on other API errors and HTTP 408", async () => {
         (err: unknown) => err instanceof ZaloApiError && err.code === "http_error",
     );
 });
+
+test("sendMessage sends parse_mode markdown by default and omits it when null", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = (async (_url: unknown, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: "m1" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+        });
+    }) as typeof fetch;
+    const api = new ZaloBotApi({ baseUrl: "https://bot-api.example.test", fetchImpl });
+    await api.sendMessage("123:secret", "chat-1", "**hello**");
+    await api.sendMessage("123:secret", "chat-1", "plain", null);
+    assert.deepEqual(bodies, [
+        { chat_id: "chat-1", text: "**hello**", parse_mode: "markdown" },
+        { chat_id: "chat-1", text: "plain" },
+    ]);
+});
+
+test("sendMessage falls back to plain text on parse_mode error but not on unrelated errors", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const apiFallback = new ZaloBotApi({
+        baseUrl: "https://bot-api.example.test",
+        fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+            bodies.push(JSON.parse(String(init?.body ?? "{}")));
+            attempt += 1;
+            if (attempt === 1) {
+                return new Response(
+                    JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid parse_mode" }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true, result: { message_id: "m2" } }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof fetch,
+    });
+    const res = await apiFallback.sendMessage("123:secret", "chat-1", "**broken");
+    assert.deepEqual(res, { message_id: "m2" });
+    assert.deepEqual(bodies, [
+        { chat_id: "chat-1", text: "**broken", parse_mode: "markdown" },
+        { chat_id: "chat-1", text: "**broken" },
+    ]);
+
+    let rateCalls = 0;
+    const apiRate = new ZaloBotApi({
+        baseUrl: "https://bot-api.example.test",
+        fetchImpl: (async () => {
+            rateCalls += 1;
+            return new Response(
+                JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests" }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            );
+        }) as typeof fetch,
+    });
+    await assert.rejects(() => apiRate.sendMessage("123:secret", "chat-1", "**hi**"));
+    assert.equal(rateCalls, 1);
+});

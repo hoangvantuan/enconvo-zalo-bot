@@ -107,8 +107,22 @@ export class ZaloBotApi {
         };
     }
 
-    async sendMessage(token: string, chatId: string, text: string): Promise<unknown> {
-        return this.call(token, "sendMessage", { chat_id: chatId, text }, undefined, this.requestTimeoutMs);
+    async sendMessage(
+        token: string,
+        chatId: string,
+        text: string,
+        parseMode: "markdown" | "html" | null = "markdown",
+    ): Promise<unknown> {
+        const body: Record<string, unknown> = { chat_id: chatId, text };
+        if (parseMode) body.parse_mode = parseMode;
+        try {
+            return await this.call(token, "sendMessage", body, undefined, this.requestTimeoutMs);
+        } catch (error) {
+            if (parseMode && isParseModeRejection(error)) {
+                return this.call(token, "sendMessage", { chat_id: chatId, text }, undefined, this.requestTimeoutMs);
+            }
+            throw error;
+        }
     }
 
     async sendPhoto(
@@ -218,6 +232,15 @@ export class ZaloBotApi {
         }
         return payload.result;
     }
+}
+
+function isParseModeRejection(error: unknown): boolean {
+    if (!(error instanceof ZaloApiError)) return false;
+    if (error.code === "http_error" && error.safeDetail === "HTTP 400") return true;
+    if (error.code === "api_error" && /\b(parse_mode|parse|markdown|html|markup|format|style)\b/i.test(error.safeDetail)) {
+        return true;
+    }
+    return false;
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
