@@ -210,8 +210,25 @@ export class FakeMultiZalo {
                     return;
                 }
                 const queue = this.updates.get(token) ?? [];
-                if (queue.length === 0) {
-                    await new Promise((resolve) => setTimeout(resolve, 15));
+                let closed =
+                    res.destroyed || res.closed || res.writableEnded || Boolean(res.socket?.destroyed);
+                if (!closed && queue.length === 0) {
+                    await new Promise<void>((resolve) => {
+                        const done = () => {
+                            clearTimeout(timer);
+                            res.off("close", onClose);
+                            resolve();
+                        };
+                        const onClose = () => {
+                            closed = true;
+                            done();
+                        };
+                        const timer = setTimeout(done, 15);
+                        res.once("close", onClose);
+                    });
+                }
+                if (closed || res.destroyed || res.closed || res.writableEnded || res.socket?.destroyed) {
+                    return;
                 }
                 if (queue.length > 0) {
                     send({ ok: true, result: queue.shift() });
