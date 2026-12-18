@@ -21,7 +21,6 @@ export interface BindingPermissions {
 }
 
 export interface GroupAccessPolicy {
-    enabled: true;
     clearedKnowledgeBases: string[];
 }
 
@@ -151,6 +150,7 @@ export type ConversationOutcome =
       };
 
 export interface DeliveryRecheckInput {
+    chatType?: string;
     botId: string;
     chatId: string;
     projectId: string;
@@ -167,6 +167,7 @@ export type DeliveryRecheckResult =
     | { ok: false; blocker: ConversationBlocker };
 
 export interface QuestionContinuationScope {
+    chatType?: string;
     botId: string;
     chatId: string;
     ownerUserId: string;

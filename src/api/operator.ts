@@ -21,6 +21,8 @@ interface OperatorParams {
         | "pairing/reject"
         | "disconnect"
         | "agent/set"
+        | "group/set"
+        | "group/get"
         | "binding/set"
         | "binding/get"
         | "binding/list"
@@ -114,6 +116,8 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },
     disconnect: { method: "POST", path: "/operator/disconnect" },
     "agent/set": { method: "POST", path: "/operator/agent/set", bodyKeys: ["agentKey", "enabled"] },
+    "group/set": { method: "POST", path: "/operator/group/set", bodyKeys: ["chatId", "enabled", "groupClearedKnowledgeBases"] },
+    "group/get": { method: "POST", path: "/operator/group/get", bodyKeys: ["chatId"] },
     "binding/set": {
         method: "POST",
         path: "/operator/binding/set",

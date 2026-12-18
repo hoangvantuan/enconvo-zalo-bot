@@ -14,7 +14,7 @@ export function matchesSession(
         (value.runtimeCommandKey === undefined || value.runtimeCommandKey === agentKey);
 }
 
-interface PrivateSession {
+interface StandardSession {
     chatId: string;
     ownerId: string;
     sessionId: string;
@@ -24,7 +24,8 @@ interface Settings {
     botId: string;
     agentKey: string;
     enabled: boolean;
-    session?: PrivateSession;
+    session?: StandardSession;
+    sessions?: StandardSession[];
 }
 
 export class StandardSessions {
@@ -43,7 +44,21 @@ export class StandardSessions {
         if (value?.botId !== botId || typeof value.enabled !== "boolean" || typeof value.agentKey !== "string") {
             throw new Error("Invalid Agent settings");
         }
-        return value;
+        return { ...value, sessions: value.sessions ?? (value.session ? [value.session] : []), session: undefined };
+    }
+
+    async groupPolicy(botId: string, chatId: string): Promise<string[] | null> {
+        const raw = await this.native.KV.get(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), null);
+        if (raw === null) return null;
+        const policy = JSON.parse(String(await this.native.EncryptUtils.decrypt(raw)));
+        if (policy?.botId !== botId || policy.chatId !== chatId || policy.enabled !== true ||
+            !Array.isArray(policy.cleared) || policy.cleared.some((entry: unknown) => typeof entry !== "string" || !entry)) return null;
+        return policy.cleared;
+    }
+
+    async saveGroup(botId: string, chatId: string, enabled: boolean, cleared: string[]): Promise<void> {
+        const encrypted = await this.native.EncryptUtils.encrypt(JSON.stringify({ botId, chatId, enabled, cleared }));
+        await this.native.KV.set(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), String(encrypted));
     }
 
     private async save(settings: Settings): Promise<void> {
@@ -63,23 +78,25 @@ export class StandardSessions {
         const previous = await this.load(botId);
         if (!(await this.agent(agentKey))) return false;
         beforeSave?.();
-        await this.save({ botId, agentKey, enabled, session: previous?.agentKey === agentKey ? previous.session : undefined });
+        await this.save({ botId, agentKey, enabled, sessions: previous?.agentKey === agentKey ? previous.sessions : [] });
         return true;
     }
 
     async invalidate(botId: string, chatId: string): Promise<void> {
         const settings = await this.load(botId);
-        if (settings?.session?.chatId === chatId) await this.save({ ...settings, session: undefined });
+        if (settings?.sessions?.some(entry => entry.chatId === chatId)) {
+            await this.save({ ...settings, sessions: settings.sessions.filter(entry => entry.chatId !== chatId) });
+        }
     }
 
     async verify(settings: Settings, sessionId: string): Promise<boolean> {
-        if (!settings.enabled || settings.session?.sessionId !== sessionId || !(await this.agent(settings.agentKey))) return false;
+        if (!settings.enabled || !settings.sessions?.some(entry => entry.sessionId === sessionId) || !(await this.agent(settings.agentKey))) return false;
         const stored = await this.host.call<Record<string, unknown>>("api/search/get_chat_session", { sessionId });
         return matchesSession(stored, sessionId, settings.agentKey, null);
     }
 
     async open(settings: Settings, chatId: string, ownerId: string): Promise<string | null> {
-        const previous = settings.session;
+        const previous = settings.sessions?.find(entry => entry.chatId === chatId);
         if (previous && previous.chatId === chatId && previous.ownerId === ownerId) {
             return await this.verify(settings, previous.sessionId) ? previous.sessionId : null;
         }
@@ -90,7 +107,8 @@ export class StandardSessions {
             sessionId, ...agent, title: "Zalo Bot: " + settings.botId + " / " + chatId, status: "idle",
         });
         if (!matchesSession(created, sessionId, settings.agentKey, null)) return null;
-        const next = { ...settings, session: { chatId, ownerId, sessionId } };
+        const sessions = (settings.sessions ?? []).filter(entry => entry.chatId !== chatId);
+        const next = { ...settings, sessions: [...sessions, { chatId, ownerId, sessionId }] };
         if (!(await this.verify(next, sessionId))) return null;
         await this.save(next);
         return sessionId;

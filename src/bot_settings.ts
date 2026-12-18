@@ -3,7 +3,7 @@ import { PLUGIN_ID } from "./plugin/id.ts";
 
 export default async function main(request: Request): Promise<EnconvoResponse> {
     try {
-        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key } = await request.json();
+        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key, group_sources } = await request.json();
         if (!action || action === "list") {
             const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
             const choices = await response.json();
@@ -22,6 +22,25 @@ export default async function main(request: Request): Promise<EnconvoResponse> {
                 return EnconvoResponse.text("Could not select Agent. Check the Agent key and Project destinations.");
             }
             return EnconvoResponse.text("Selected Agent " + agentKey + " for " + botId + ".");
+        }
+        if (action === "group_enable" || action === "group_disable" || action === "group_bind") {
+            const chatId = conversation_id?.trim();
+            if (!botId || !chatId) return EnconvoResponse.text("Select a bot and enter the Group ID.");
+            const groupClearedKnowledgeBases = (group_sources ?? "").split(",").map((id: string) => id.trim()).filter(Boolean);
+            const enabled = action === "group_enable";
+            const bind = action === "group_bind";
+            if (bind && !project_id?.trim()) return EnconvoResponse.text("Enter the Project ID.");
+            const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", {
+                botId, chatId, groupClearedKnowledgeBases,
+                ...(bind ? { action: "binding/set", chatType: "GROUP", projectId: project_id.trim() } : { action: "group/set", enabled }),
+            });
+            const result = await response.json();
+            if (result.error === "groups_disabled") return EnconvoResponse.text("Groups remain disabled pending verification.");
+            if (!response.ok || result.error || (bind ? result.binding?.chatType !== "GROUP" : result.enabled !== enabled)) {
+                return EnconvoResponse.text("Could not change Group settings.");
+            }
+            if (bind) return EnconvoResponse.text("Bound Group to Project. Access unchanged.");
+            return EnconvoResponse.text(enabled ? "Enabled Group." : "Disabled Group.");
         }
         if (action === "bind" || action === "unbind") {
             if (!botId) return EnconvoResponse.text("Select a bot in settings first.");

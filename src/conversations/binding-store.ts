@@ -24,6 +24,7 @@ function verifiedBindings(raw: unknown, botId: string): ConversationBinding[] {
             (entry.hostSessionId !== null && (typeof entry.hostSessionId !== "string" || !entry.hostSessionId.trim()))) {
             throw new Error("Invalid conversation Binding");
         }
+        if (isRecord(entry.group)) delete entry.group.enabled;
         chats.add(entry.chatId);
     }
     return raw.bindings;

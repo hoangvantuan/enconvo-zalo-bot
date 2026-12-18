@@ -237,9 +237,8 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
                 return "ignored";
             }
-            binding = await this.conversations.getBinding(botId, message.chat.id);
-            if (!binding || binding.chatType !== "GROUP") {
-                this.log("warn", "group_message_rejected", { botId, code: "unbound_group" });
+            if (!(await this.conversations.groupPolicy(botId, message.chat.id))) {
+                this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";
             }
             const mentioned =
@@ -257,7 +256,7 @@ export class ConversationPipeline {
         } else if (message.chat.id !== owner.chatId) {
             return "ignored";
         }
-        if (!binding && mediaDescriptor && !isGroup) {
+        if (mediaDescriptor) {
             binding = await this.conversations.getBinding(botId, message.chat.id);
         }
         const textValue = typeof message.text === "string" ? message.text : "";
@@ -891,9 +890,9 @@ export class ConversationPipeline {
     private async pendingScopeIsCurrent(row: StoredInboundMessage, pending: StoredPendingQuestion): Promise<boolean> {
         if (pending.botId !== row.botId || pending.chatId !== row.chatId) return false;
         if (pending.ownerUserId !== row.ownerUserId || pending.ownerChatId !== row.ownerChatId) return false;
-        if (pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
+        if (row.chatType !== "GROUP" && pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
         const binding = await this.conversations.getBinding(row.botId, row.chatId);
-        if (!binding) return false;
+        if (!binding) return row.chatType === "GROUP" && !pending.projectId && !!pending.hostSessionId;
         if (binding.projectId !== pending.projectId || binding.agentKey !== pending.agentKey) return false;
         if (binding.revision !== pending.bindingRevision || binding.generation !== pending.bindingGeneration) return false;
         if (pending.kind === "attachment") {
@@ -1059,6 +1058,7 @@ export class ConversationPipeline {
         return {
             botId: pending.botId,
             chatId: pending.chatId,
+            chatType: row.chatType,
             ownerUserId: pending.ownerUserId,
             ownerChatId: pending.ownerChatId,
             projectId: pending.projectId,
@@ -1666,6 +1666,7 @@ export class ConversationPipeline {
                 bindingGeneration: item.bindingGeneration,
                 hostSessionId: item.hostSessionId,
                 ownerUserId: item.ownerUserId,
+                chatType: item.chatType,
                 itemKind: item.itemKind,
             });
         } catch {
@@ -1812,14 +1813,9 @@ export class ConversationPipeline {
         } catch {
             binding = null;
         }
-        if (
-            !binding ||
-            binding.chatType !== "GROUP" ||
-            binding.revision !== item.bindingRevision ||
-            binding.generation !== item.bindingGeneration
-        ) {
-            return;
-        }
+        if (binding ? binding.chatType !== "GROUP" || binding.revision !== item.bindingRevision ||
+            binding.generation !== item.bindingGeneration : item.projectId !== "" || item.bindingRevision !== 0) return;
+        if (!(await this.conversations.groupPolicy(item.botId, item.chatId))) return;
         try {
             await this.sendMessage({
                 botId: item.botId,
