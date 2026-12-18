@@ -2,7 +2,7 @@
 
 Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://bot.zapps.me/) with explicit owner pairing, per-conversation isolation, and durable message delivery.
 
-## Current status (`0.1.0`)
+## Current status (`0.1.x`)
 
 | Capability | Status | Notes |
 | --- | --- | --- |
@@ -18,23 +18,30 @@ Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://
 ## Requirements
 
 - **Enconvo** `>= 2.5.12` (tested on `2.5.20-beta-2`).
-- **Node.js** `>= 22.18.0` (Node 24 recommended) when installing from GitHub source or running tests (`node:sqlite` + native TypeScript support).
+- **Node.js** `>= 22.18.0` (Node 24 recommended) — *only* needed if you build from source or run tests (`node:sqlite` + native TypeScript support); not required when installing from `@dist`.
 - An official **Zalo Bot token** created on the Zalo Bot Platform.
 
-## Install
+## Install & update
 
-Install directly from GitHub with the Enconvo CLI (preview first if desired):
+Install the latest prebuilt release from the `dist` branch (no Node.js, npm, or build needed):
 
 ```sh
-enconvo plugin install --preview hoangvantuan/enconvo-zalo-bot
-enconvo plugin install hoangvantuan/enconvo-zalo-bot
+enconvo plugin install hoangvantuan/enconvo-zalo-bot@dist
 ```
 
-Enconvo downloads the repository, builds the plugin, and loads it. To pin a specific version once tagged, append `@<tag>`.
+Keep `@dist`: it holds the built files of the latest release. Other branches hold source code, and pinned version tags (such as `@v0.1.1`) do not advance on update.
+
+To update later, use Enconvo's **Updates** list or run:
+
+```sh
+enconvo plugin update zalo_bot
+```
+
+If you previously installed `zalo_bot` from source or a `.zip`, switch once so updates follow `@dist`: uninstall first (`enconvo plugin uninstall zalo_bot`), then run the install command above. (To build from source instead, see [Development](#development).)
 
 ## Quickstart (private 1:1 over long polling)
 
-> **Setup note:** `0.1.0` does not ship a graphical setup wizard yet. You can run the steps below in a terminal against Enconvo's loopback-only Local API (`http://127.0.0.1:54535`), or ask an Enconvo Agent to walk you through setup using the bundled `zalo_bot` skill (still enter your bot token directly in your terminal rather than pasting it into chat).
+> **Setup note:** `0.1.x` does not ship a graphical setup wizard yet. You can run the steps below in a terminal against Enconvo's loopback-only Local API (`http://127.0.0.1:54535`), or ask an Enconvo Agent to walk you through setup using the bundled `zalo_bot` skill (still enter your bot token directly in your terminal rather than pasting it into chat).
 
 ### 1. Save your bot token
 
