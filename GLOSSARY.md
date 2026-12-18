@@ -9,8 +9,12 @@ The person whose verified Zalo identity is the only permitted sender in v1.
 _Avoid_: First sender, administrator
 
 **Binding**:
-The verified association of one Zalo conversation with a Project in the bot’s Workspace. Each **Group** and the **Bot owner**’s private chat have independent bindings to the bot’s agent.
+An optional, verified association between a Zalo conversation and a Project in the bot’s Workspace. A **Binding** does not grant permission to use the bot or share Project content.
 _Avoid_: Active window, session
+
+**Standard session**:
+An Enconvo session without a Project, specific to one bot and one authorized Zalo conversation.
+_Avoid_: Default Project, fallback session
 
 **Group**:
 A Zalo conversation where the **Bot owner** can address the bot and other members can see its replies. Each group has its own conversation history even when it shares a Project with another group.
