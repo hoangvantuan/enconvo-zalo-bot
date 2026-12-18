@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { botBindingsKey } from "../src/pairing/bot-storage.ts";
 import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
@@ -59,7 +60,8 @@ async function pairAndBind(
         token: string;
         ownerId: string;
         chatId: string;
-        projectId: string;
+        projectId?: string;
+        enabled?: boolean;
         fake: FakeMultiZalo;
         enconvo: FakeEnconvoNative;
     },
@@ -83,6 +85,13 @@ async function pairAndBind(
     input.enconvo.alertAction = "confirm";
     const confirmed = await harness.confirmOwner({ botId: input.botId });
     assert.equal(confirmed.body.confirmed, true);
+    if (!input.projectId) {
+        const settings = await harness.call({
+            action: "agent/set", botId: input.botId, agentKey: AGENT, enabled: input.enabled ?? true,
+        });
+        assert.equal(settings.status, 200, JSON.stringify(settings.body));
+        return;
+    }
     const binding = await harness.call({
         action: "binding/set",
         botId: input.botId,
@@ -92,6 +101,119 @@ async function pairAndBind(
     });
     assert.equal(binding.status, 200, JSON.stringify(binding.body));
 }
+
+test("private Standard chat uses the selected Agent and native Memory without a Project", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    Object.assign(host.agentConfigs.get(AGENT)!, { enable_memory: true, memory_write: true });
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-standard-"));
+    let harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo });
+    fake.enqueue(TOKEN_A, privateText("hello", OWNER_A, CHAT_A, "Owner A", "standard-1"));
+    await waitFor(() => sendTexts(fake, TOKEN_A).length === 1, "Standard reply");
+    assert.equal(host.answeredTurns[0]?.projectId, null);
+    assert.equal(host.memoryWrites[0]?.text, "hello");
+    assert.equal(host.sessions.get(host.answeredTurns[0]!.sessionId)?.extensionName, "shared_agent");
+    assert.equal((await harness.call({ action: "binding/get", botId: BOT_A, chatId: CHAT_A })).body.binding, null);
+    fake.addBot({ token: TOKEN_B, botId: BOT_B, accountName: "bot.PrivateB" });
+    await pairAndBind(harness, { botId: BOT_B, token: TOKEN_B, ownerId: OWNER_B, chatId: CHAT_A, fake, enconvo });
+    fake.enqueue(TOKEN_B, privateText("hello B", OWNER_B, CHAT_A, "Owner B", "standard-1"));
+    await waitFor(() => sendTexts(fake, TOKEN_B).length === 1, "independent Standard reply");
+    assert.notEqual(host.answeredTurns[0]!.sessionId, host.answeredTurns[1]!.sessionId);
+    await harness.stop();
+    harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+    assert.equal((await harness.startup()).status, 200);
+    fake.enqueue(TOKEN_A, privateText("follow-up", OWNER_A, CHAT_A, "Owner A", "standard-2"));
+    await waitFor(() => sendTexts(fake, TOKEN_A).length === 2, "resumed Standard reply");
+    assert.equal(host.answeredTurns[2]!.sessionId, host.answeredTurns[0]!.sessionId);
+    assert.equal(host.createdSessionIds.length, 2);
+});
+
+test("private Standard chat withholds answers for a different session or Agent", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    const call = host.call.bind(host);
+    host.call = async <T>(route: string, params?: Record<string, unknown>): Promise<T> => {
+        const result = await call<T>(route, params);
+        return route === "agent/call" && params?.message === "wrong session" ? { ...result, sessionId: "other" } : result;
+    };
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-standard-"));
+    const harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo });
+    fake.enqueue(TOKEN_A, privateText("wrong session", OWNER_A, CHAT_A, "Owner A", "bad-session"));
+    await waitFor(() => harness.outcomes.length === 1, "session check");
+    assert.equal(harness.outcomes[0]?.status, "blocked");
+    host.agentIdentityOverride = "other|agent";
+    fake.enqueue(TOKEN_A, privateText("wrong agent", OWNER_A, CHAT_A, "Owner A", "bad-agent"));
+    await waitFor(() => harness.outcomes.length === 2, "Agent check");
+    assert.equal(harness.outcomes[1]?.status, "blocked");
+    assert.equal(sendTexts(fake, TOKEN_A).length, 0);
+});
+
+test("private routing rejects disabled bots, strangers and unverified destinations without Standard fallback", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-standard-"));
+    const harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo, enabled: false });
+    const send = (id: string, owner = OWNER_A) => fake.enqueue(TOKEN_A, privateText(id, owner, CHAT_A, owner, id));
+    send("disabled");
+    await waitFor(() => harness.outcomes.length === 1, "disabled bot");
+    assert.equal(host.agentCalls().length, 0);
+    const select = (enabled: boolean) => harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled });
+    assert.equal((await select(true)).status, 200);
+    send("stranger", OWNER_B);
+    host.omitPlacementFromCreateResponse = true;
+    send("unknown placement");
+    await waitFor(() => harness.outcomes.length === 2, "unconfirmed Standard placement");
+    assert.equal(host.agentCalls().length, 0);
+    host.omitPlacementFromCreateResponse = false;
+    assert.equal((await harness.call({ action: "binding/set", botId: BOT_A, chatId: CHAT_A,
+        agentKey: AGENT, projectId: "proj-alpha" })).status, 200);
+    send("bound");
+    await waitFor(() => sendTexts(fake, TOKEN_A).length === 1, "Project reply");
+    assert.equal(host.answeredTurns[0]?.projectId, "proj-alpha");
+    host.projects[0]!.exists = false;
+    send("missing Project");
+    await waitFor(() => harness.outcomes.length === 4, "missing Project");
+    assert.equal(host.agentCalls().length, 1);
+    host.projects[0]!.exists = true;
+    assert.equal((await select(false)).status, 200);
+    send("disabled Project");
+    await waitFor(() => harness.outcomes.length === 5, "disabled bound bot");
+    assert.equal(host.agentCalls().length, 1);
+    assert.equal((await select(true)).status, 200);
+    const read = enconvo.KV.get.bind(enconvo.KV);
+    enconvo.KV.get = async (key, fallback) => key === botBindingsKey(BOT_A)
+        ? enconvo.EncryptUtils.encrypt("{}") : read(key, fallback);
+    send("unreadable Binding");
+    await waitFor(() => harness.outcomes.length === 6, "malformed Binding");
+    assert.equal(host.agentCalls().length, 1);
+});
 
 async function statusFor(harness: MultiHarness, botId: string): Promise<any> {
     return (await harness.call({ action: "status", botId })).body;

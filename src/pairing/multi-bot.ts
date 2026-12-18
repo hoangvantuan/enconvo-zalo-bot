@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import type { HostClient } from "../compatibility/types.ts";
+import { StandardSessions } from "../conversations/standard.ts";
 import {
     ConversationService,
     createEnconvoKvBindingStore,
@@ -98,6 +99,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         this.conversations = options.host
             ? new ConversationService({
                   host: options.host,
+                  standard: new StandardSessions(options.native, options.host),
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
                   timeZone: options.timeZone,
@@ -341,7 +343,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             return this.handleToken(request, rawText, body, bodyParsed, selectorProvided, selector);
         }
 
-        if (pathname.startsWith("/operator/binding/")) {
+        if (pathname === "/operator/agent/set" || pathname.startsWith("/operator/binding/")) {
             return this.handleBindingPath(pathname, body, selectorProvided, selector);
         }
 
@@ -476,6 +478,13 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         const botId = selection.botId;
         const params = body;
 
+        if (pathname === "/operator/agent/set") {
+            if (typeof params.agentKey !== "string" || typeof params.enabled !== "boolean") {
+                return json(400, { error: "invalid_agent_settings" });
+            }
+            const saved = await this.conversations.setAgent(botId, params.agentKey.trim(), params.enabled);
+            return saved ? json(200, { botId, enabled: params.enabled }) : json(409, { error: "agent_unresolved" });
+        }
         if (pathname === "/operator/binding/set") {
             const result = await this.conversations.setBinding({
                 botId,

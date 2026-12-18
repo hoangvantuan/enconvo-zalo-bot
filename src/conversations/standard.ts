@@ -1,0 +1,87 @@
+import { randomUUID } from "node:crypto";
+import type { HostClient } from "../compatibility/types.ts";
+import type { EnconvoNativeApi } from "../pairing/enconvo-adapters.ts";
+import { botStateKey } from "../pairing/bot-storage.ts";
+
+interface PrivateSession {
+    chatId: string;
+    ownerId: string;
+    sessionId: string;
+}
+
+interface Settings {
+    botId: string;
+    agentKey: string;
+    enabled: boolean;
+    session?: PrivateSession;
+}
+
+export class StandardSessions {
+    private readonly native: EnconvoNativeApi;
+    private readonly host: HostClient;
+
+    constructor(native: EnconvoNativeApi, host: HostClient) {
+        this.native = native;
+        this.host = host;
+    }
+
+    async load(botId: string): Promise<Settings | null> {
+        const raw = await this.native.KV.get(botStateKey(botId) + ":agent", null);
+        if (raw === null) return null;
+        const value = JSON.parse(String(await this.native.EncryptUtils.decrypt(raw)));
+        if (value?.botId !== botId || typeof value.enabled !== "boolean" || typeof value.agentKey !== "string") {
+            throw new Error("Invalid Agent settings");
+        }
+        return value;
+    }
+
+    private async save(settings: Settings): Promise<void> {
+        const encrypted = await this.native.EncryptUtils.encrypt(JSON.stringify(settings));
+        await this.native.KV.set(botStateKey(settings.botId) + ":agent", String(encrypted));
+    }
+
+    private async agent(agentKey: string) {
+        if (!/^[^|\s]+\|[^|\s]+$/.test(agentKey)) return null;
+        const [extensionName, commandName] = agentKey.split("|");
+        const config = await this.host.call<Record<string, unknown>>("enconvo/get_command_config", { commandKey: agentKey });
+        if (config?.extensionName !== extensionName || config.commandName !== commandName) return null;
+        return { extensionName, commandName };
+    }
+
+    async select(botId: string, agentKey: string, enabled: boolean): Promise<boolean> {
+        const previous = await this.load(botId);
+        if (!(await this.agent(agentKey))) return false;
+        await this.save({ botId, agentKey, enabled, session: previous?.agentKey === agentKey ? previous.session : undefined });
+        return true;
+    }
+
+    private matches(value: Record<string, unknown>, sessionId: string, agentKey: string): boolean {
+        return value?.projectId === null && (value.sessionId ?? value.id) === sessionId &&
+            (value.id === undefined || value.id === sessionId) &&
+            value.extensionName + "|" + value.commandName === agentKey;
+    }
+
+    async verify(settings: Settings, sessionId: string): Promise<boolean> {
+        if (!settings.enabled || settings.session?.sessionId !== sessionId || !(await this.agent(settings.agentKey))) return false;
+        const stored = await this.host.call<Record<string, unknown>>("api/search/get_chat_session", { sessionId });
+        return this.matches(stored, sessionId, settings.agentKey);
+    }
+
+    async open(settings: Settings, chatId: string, ownerId: string): Promise<string | null> {
+        const previous = settings.session;
+        if (previous && previous.chatId === chatId && previous.ownerId === ownerId) {
+            return await this.verify(settings, previous.sessionId) ? previous.sessionId : null;
+        }
+        const agent = await this.agent(settings.agentKey);
+        if (!agent) return null;
+        const sessionId = randomUUID();
+        const created = await this.host.call<Record<string, unknown>>("api/search/create_chat_session", {
+            sessionId, ...agent, title: "Zalo Bot: " + settings.botId + " / " + chatId, status: "idle",
+        });
+        if (!this.matches(created, sessionId, settings.agentKey)) return null;
+        const next = { ...settings, session: { chatId, ownerId, sessionId } };
+        if (!(await this.verify(next, sessionId))) return null;
+        await this.save(next);
+        return sessionId;
+    }
+}

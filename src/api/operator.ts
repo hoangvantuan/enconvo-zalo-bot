@@ -15,6 +15,7 @@ interface OperatorParams {
         | "pairing/confirm"
         | "pairing/reject"
         | "disconnect"
+        | "agent/set"
         | "binding/set"
         | "binding/get"
         | "binding/list"
@@ -43,6 +44,7 @@ interface OperatorParams {
     projectId?: string;
     /** Agent command key in <extension>|<command> form for `binding/set`. */
     agentKey?: string;
+    enabled?: boolean;
     /** Expected Workspace id for `binding/set`; omitted resolves current only. */
     workspaceId?: string;
     /** Conversation type for `binding/set`; Groups stay disabled. */
@@ -70,6 +72,7 @@ type BodyKey =
     | "chatId"
     | "projectId"
     | "agentKey"
+    | "enabled"
     | "workspaceId"
     | "chatType"
     | "messageId"
@@ -100,6 +103,7 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "pairing/confirm": { method: "POST", path: "/operator/pairing/confirm", bodyKeys: ["candidateId", "userId"] },
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },
     disconnect: { method: "POST", path: "/operator/disconnect" },
+    "agent/set": { method: "POST", path: "/operator/agent/set", bodyKeys: ["agentKey", "enabled"] },
     "binding/set": {
         method: "POST",
         path: "/operator/binding/set",

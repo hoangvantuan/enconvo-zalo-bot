@@ -24,7 +24,10 @@ import type {
 } from "./types.ts";
 import type { StagedContextFile } from "./media.ts";
 
+import type { StandardSessions } from "./standard.ts";
+
 export interface ConversationServiceOptions {
+    standard?: StandardSessions;
     host: HostClient;
     store: BindingStore;
     now?: () => number;
@@ -380,6 +383,7 @@ async function resolveIsolation(
 }
 
 export class ConversationService {
+    private readonly standard?: StandardSessions;
     private readonly host: HostClient;
     private readonly store: BindingStore;
     private readonly now: () => number;
@@ -390,6 +394,7 @@ export class ConversationService {
 
     constructor(options: ConversationServiceOptions) {
         this.host = options.host;
+        this.standard = options.standard;
         this.store = options.store;
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
@@ -408,6 +413,11 @@ export class ConversationService {
         return run.finally(() => {
             if (this.locks.get(key) === tail) this.locks.delete(key);
         });
+    }
+
+    async setAgent(botId: string, agentKey: string, enabled: boolean): Promise<boolean> {
+        if (!this.standard) return false;
+        return this.serialize(botId, () => this.standard!.select(botId, agentKey, enabled)).catch(() => false);
     }
 
     async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
@@ -664,8 +674,35 @@ export class ConversationService {
             });
             bindings = loaded.current;
             binding = loaded.match;
+            if (binding && this.standard) {
+                const selected = await this.standard.load(botId);
+                if (selected && (!selected.enabled || selected.agentKey !== binding.agentKey)) {
+                    return blocked("agent_unavailable", "The selected Agent is disabled or differs from the Binding.");
+                }
+            }
         } catch {
             return blocked("binding_store_unavailable", "Stored bindings could not be read.");
+        }
+        if (!binding && this.standard && message.chat.type === "PRIVATE" && context.bot?.id === botId &&
+            context.owner.chatId === chatId && typeof message.text === "string" && !options?.contextBuilder) {
+            const ownerId = context.owner.userId;
+            const standard = this.standard;
+            const route = await this.serialize(botId, async () => {
+                const settings = await standard.load(botId);
+                if (!settings?.enabled) return null;
+                const hostSessionId = await standard.open(settings, chatId, ownerId);
+                if (!hostSessionId || (await this.store.load(botId)).some(entry => entry.chatId === chatId)) return null;
+                return { botId, chatId, projectId: "", agentKey: settings.agentKey, hostSessionId,
+                    bindingRevision: 0, bindingGeneration: 0 };
+            }).catch(() => null);
+            if (!route) return blocked("standard_unavailable", "No verified Standard session is available.");
+            const response = await this.host.call("agent/call", {
+                sessionId: route.hostSessionId, message: message.text,
+            }).catch(() => null);
+            if (!isRecord(response) || response.sessionId !== route.hostSessionId || response.newChat !== false) {
+                return blocked("session_isolation_unproven", "The answer did not confirm the Standard session.", true);
+            }
+            return interpretAgentResponse(response, route);
         }
         if (!binding) {
             return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
@@ -1180,6 +1217,14 @@ export class ConversationService {
             }
             const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const commandReply = input.itemKind === "command";
+            try {
+                const selected = await this.standard?.load(botId);
+                if (selected && (!selected.enabled || (input.agentKey && input.agentKey !== selected.agentKey))) {
+                    return { ok: false, blocker: blocker("agent_unavailable", "The selected Agent is unavailable.") };
+                }
+            } catch {
+                return { ok: false, blocker: blocker("agent_unavailable", "Agent settings could not be verified.") };
+            }
             const noticeReply = input.itemKind === "notice";
             const unboundCommandSnapshot =
                 commandReply &&
@@ -1189,6 +1234,17 @@ export class ConversationService {
                 input.bindingGeneration === 0;
             if (!binding) {
                 if (unboundCommandSnapshot) return { ok: true };
+                if (this.standard && !input.projectId && input.hostSessionId) {
+                    try {
+                        const settings = await this.standard.load(botId);
+                        if (settings?.session?.chatId === chatId && settings.session.ownerId === input.ownerUserId &&
+                            settings.agentKey === input.agentKey && await this.standard.verify(settings, input.hostSessionId)) {
+                            return { ok: true };
+                        }
+                    } catch {
+                        return { ok: false, blocker: blocker("standard_unavailable", "Standard session verification failed.") };
+                    }
+                }
                 return {
                     ok: false,
                     blocker: blocker("binding_missing", "The conversation Binding no longer exists."),

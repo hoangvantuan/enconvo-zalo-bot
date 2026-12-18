@@ -11,9 +11,22 @@ function isRecord(value: unknown): value is Record<string, any> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeBindings(raw: unknown): ConversationBinding[] {
-    if (!isRecord(raw) || !Array.isArray(raw.bindings)) return [];
-    return raw.bindings.filter((entry): entry is ConversationBinding => isRecord(entry) && typeof entry.botId === "string" && typeof entry.chatId === "string");
+function verifiedBindings(raw: unknown, botId: string): ConversationBinding[] {
+    if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.bindings)) throw new Error("Invalid Binding store");
+    const chats = new Set<string>();
+    for (const entry of raw.bindings) {
+        if (!isRecord(entry) || entry.schemaVersion !== 1 || entry.botId !== botId ||
+            typeof entry.chatId !== "string" || !entry.chatId || entry.chatId.trim() !== entry.chatId ||
+            chats.has(entry.chatId) || !["PRIVATE", "GROUP"].includes(entry.chatType) ||
+            typeof entry.projectId !== "string" || !entry.projectId.trim() ||
+            typeof entry.workspaceId !== "string" || !entry.workspaceId.trim() ||
+            typeof entry.agentKey !== "string" || !entry.agentKey.trim() ||
+            (entry.hostSessionId !== null && (typeof entry.hostSessionId !== "string" || !entry.hostSessionId.trim()))) {
+            throw new Error("Invalid conversation Binding");
+        }
+        chats.add(entry.chatId);
+    }
+    return raw.bindings;
 }
 
 /**
@@ -34,10 +47,10 @@ export class EnconvoKvBindingStore implements BindingStore {
 
     async load(botId: string): Promise<ConversationBinding[]> {
         const stored = await this.native.KV.get(this.keyForBot(botId), null);
-        if (stored === null || stored === undefined || stored === "") return [];
+        if (stored === null) return [];
         const plaintext = String(await this.native.EncryptUtils.decrypt(stored));
         const parsed: unknown = JSON.parse(plaintext);
-        return normalizeBindings(parsed);
+        return verifiedBindings(parsed, botId);
     }
 
     async save(botId: string, bindings: ConversationBinding[]): Promise<void> {
