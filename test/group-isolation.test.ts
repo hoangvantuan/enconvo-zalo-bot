@@ -4,10 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { NativeAPI } from "@enconvo/api";
-import settings from "../src/bot_settings.ts";
-import operator from "../src/api/operator.ts";
-import manifest from "../package.json" with { type: "json" };
 import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
@@ -30,7 +26,6 @@ const OWNER_A = "group-owner-a";
 const PRIVATE_CHAT = "group-private-chat";
 const GROUP_1 = "group-chat-1";
 const GROUP_2 = "group-chat-2";
-const GROUP_3 = "group-chat-unbound";
 const AGENT = "shared_agent|chat_command";
 const CLEARED = ["kb-cleared"];
 
@@ -127,18 +122,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
         assert.equal((await bindConversation(harness, { chatId: PRIVATE_CHAT, projectId: "proj-alpha", chatType: "PRIVATE" })).status, 200);
         assert.equal((await bindConversation(harness, { chatId: GROUP_1, projectId: "proj-alpha", chatType: "GROUP" })).status, 200);
         assert.equal((await bindConversation(harness, { chatId: GROUP_2, projectId: "proj-alpha", chatType: "GROUP" })).status, 200);
-        assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_1, enabled: false })).status, 200);
-        const before = (await statusFor(harness)).polling.processedUpdates;
-        fake.enqueue(TOKEN_A, groupMediaEvent({
-            text: "bound but not authorized", fromId: OWNER_A, chatId: GROUP_1, messageId: "disabled-bound",
-            mentions: [{ id: BOT_A, isBot: true }],
-        }));
-        await waitFor(async () => (await statusFor(harness!)).polling.processedUpdates > before, "disabled Group processed");
-        assert.equal((await statusFor(harness)).conversation.accepted, 0);
-        for (const chatId of [GROUP_1, GROUP_2]) {
-            assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId, enabled: true,
-                groupClearedKnowledgeBases: CLEARED })).status, 200);
-        }
         const g1BindingBefore = (await harness.call({ action: "binding/get", botId: BOT_A, chatId: GROUP_1 })).body.binding;
         const g2BindingBefore = (await harness.call({ action: "binding/get", botId: BOT_A, chatId: GROUP_2 })).body.binding;
         const privateBindingBefore = (await harness.call({ action: "binding/get", botId: BOT_A, chatId: PRIVATE_CHAT })).body.binding;
@@ -159,7 +142,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
         await waitFor(() => host.answeredTurns.length === 1, "group one owner mention called agent");
         await waitFor(() => messagesTo(fake, GROUP_1).length === 1, "group one reply delivered");
 
-        assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_3, enabled: false })).status, 200);
         const beforeRejected = (await statusFor(harness)).polling.processedUpdates;
         fake.enqueue(
             TOKEN_A,
@@ -202,19 +184,8 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
                 mentions: [{ id: "some-other-bot", isBot: true }],
             }),
         );
-        fake.enqueue(
-            TOKEN_A,
-            groupMediaEvent({
-                text: "disabled group",
-                fromId: OWNER_A,
-                chatId: GROUP_3,
-                messageId: "m-unbound-1",
-                mentions: [{ id: BOT_A, isBot: true }],
-                media: { kind: "image", url: passiveMediaUrl, fileName: "unbound.png" },
-            }),
-        );
         await waitFor(
-            async () => (await statusFor(harness!)).polling.processedUpdates >= beforeRejected + 5,
+            async () => (await statusFor(harness!)).polling.processedUpdates >= beforeRejected + 4,
             "rejected group events processed",
         );
         assert.equal(host.answeredTurns.length, 1);
@@ -344,10 +315,6 @@ test("two Standard Groups and a private chat resume separate sessions with nativ
     });
     await pairOwner(harness, fake, enconvo);
     assert.equal((await harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled: true })).status, 200);
-    for (const chatId of [GROUP_1, GROUP_2]) {
-        assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId, enabled: true,
-            groupClearedKnowledgeBases: CLEARED })).status, 200);
-    }
     const send = async (chatId: string, messageId: string) => {
         const before = messagesTo(fake, chatId).length;
         fake.enqueue(TOKEN_A, chatId === PRIVATE_CHAT ? privateText(messageId, OWNER_A, chatId, "Owner", messageId) :
@@ -383,159 +350,7 @@ test("two Standard Groups and a private chat resume separate sessions with nativ
     assert.equal(messagesTo(fake, GROUP_1).at(-1)!.text, "Continued original report");
 });
 
-for (const result of ["reply", "Clarification", "attachment"]) {
-    test("revoking Group access retires a delayed " + result + " even after re-enabling", async (t) => {
-        const fake = new FakeMultiZalo();
-        fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
-        await fake.start();
-        const enconvo = new FakeEnconvoNative();
-        const host = makeHost();
-        const gate = Promise.withResolvers<void>();
-        const harness = await startMultiHarness({ fake, enconvo, host, groupsMode: "enabled",
-            media: mediaOptions(host, new FakeMediaTransport()) });
-        t.after(async () => {
-            gate.resolve();
-            await harness.stop();
-            await fake.close();
-            fs.rmSync(harness.dataDir, { recursive: true, force: true });
-        });
-        await pairOwner(harness, fake, enconvo);
-        assert.equal((await harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled: true })).status, 200);
-        if (result !== "reply") {
-            assert.equal((await bindConversation(harness, { chatId: GROUP_1, projectId: "proj-alpha", chatType: "GROUP" })).status, 200);
-        }
-        const setAccess = async (enabled: boolean) => {
-            const response = await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_1,
-                enabled, groupClearedKnowledgeBases: CLEARED });
-            assert.equal(response.body.enabled, enabled);
-        };
-        await setAccess(true);
-        host.agentCallGate = gate.promise;
-        host.agentCallOverride = params => ({
-            sessionId: params.sessionId, agent: AGENT, status: "done", newChat: false, answer: "Restricted result",
-            ...(result === "Clarification" ? { question: { questionId: "restricted", title: "Secret", message: "Which file?", mode: "input" } } : {}),
-            ...(result === "attachment" ? { attachments: [{ fileName: "salary.png", mimeType: "image/png",
-                dataBase64: Buffer.from(pngBytes()).toString("base64") }] } : {}),
-        });
-        const send = (messageId: string) => fake.enqueue(TOKEN_A, groupMediaEvent({ text: messageId,
-            fromId: OWNER_A, chatId: GROUP_1, messageId, mentions: [{ id: BOT_A, isBot: true }] }));
-        send("old");
-        await waitFor(() => host.agentCalls().length === 1, "delayed Group turn");
-        await setAccess(false);
-        gate.resolve();
-        await setAccess(true);
-        host.agentCallOverride = null;
-        send("fresh");
-        await waitFor(() => messagesTo(fake, GROUP_1).length === 1, "fresh reply");
-        assert.equal(host.agentCalls().length, 2);
-        assert.notEqual(host.agentCalls()[0]!.params.sessionId, host.agentCalls()[1]!.params.sessionId);
-        assert.doesNotMatch(JSON.stringify(messagesTo(fake)), /Restricted|Which file|Secret|salary/);
-        assert.equal(fake.callsFor("sendPhoto", TOKEN_A).length, 0);
-        assert.equal(fake.callsFor("sendFile", TOKEN_A).length, 0);
-        assert.equal(host.calls.some(call => call.route === "agent/call/answer"), false);
-    });
-}
-
-test("Group settings enable only the selected bot and do not require a Project", async (t) => {
-    const fake = new FakeMultiZalo();
-    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
-    fake.addBot({ token: "fake-group-b", botId: "bot-b", accountName: "bot.GroupB" });
-    await fake.start();
-    t.after(() => fake.close());
-    const enconvo = new FakeEnconvoNative();
-    const host = makeHost();
-    const harness = await startMultiHarness({ fake, enconvo, host, groupsMode: "enabled" });
-    t.after(async () => {
-        await harness.stop();
-        fs.rmSync(harness.dataDir, { recursive: true, force: true });
-    });
-    await pairOwner(harness, fake, enconvo);
-    assert.equal((await harness.call({ action: "bots/add", token: "fake-group-b" })).status, 200);
-    t.mock.method(NativeAPI, "localApi", (route, params) => {
-        assert.equal(route, "zalo_bot/operator");
-        return operator(new Request("http://local", { method: "POST", body: JSON.stringify(params) }));
-    });
-    const actions = manifest.commands.find(command => command.name === "bot_settings")!.preferences!
-        .find(item => item.name === "bot_action")!.data!;
-    const apply = async (title: string) => {
-        const action = actions.find(item => item.title === title);
-        assert.ok(action);
-        return JSON.stringify(await settings(new Request("http://local", { method: "POST", body: JSON.stringify({
-            selected_bot: BOT_A, conversation_id: GROUP_1, bot_action: action.value,
-        }) })));
-    };
-    const policy = async (botId: string) => (await harness.call({ action: "group/get", botId, chatId: GROUP_1 })).body;
-    assert.equal(JSON.stringify(await policy(BOT_A)).includes(GROUP_1), false);
-    assert.equal((await policy(BOT_A)).enabled, false);
-    assert.match(await apply("Enable Group"), /Enabled Group/);
-    assert.equal((await policy(BOT_A)).enabled, true);
-    assert.equal((await policy("bot-b")).enabled, false);
-    const other = { botId: "bot-b" };
-    assert.equal((await harness.call({ action: "polling/start", ...other })).status, 200);
-    const pairing = await harness.call({ action: "pairing/start", ...other });
-    fake.enqueue("fake-group-b", privateText(pairing.body.pairing.code, OWNER_A, PRIVATE_CHAT, OWNER_A, "pair-b"));
-    const status = async () => (await harness.call({ action: "status", ...other })).body;
-    await waitFor(async () => (await status()).pendingOwner?.userId === OWNER_A, "second owner verified");
-    assert.equal((await harness.confirmOwner(other)).body.confirmed, true);
-    assert.equal((await harness.call({ action: "agent/set", ...other, enabled: true, agentKey: AGENT })).status, 200);
-    assert.equal((await harness.call({ action: "group/set", ...other, chatId: GROUP_1, enabled: false })).status, 200);
-    const before = (await status()).polling.processedUpdates;
-    fake.enqueue("fake-group-b", groupMediaEvent({ text: "same Group", fromId: OWNER_A, chatId: GROUP_1,
-        messageId: "other-bot", mentions: [{ id: "bot-b", isBot: true }] }));
-    await waitFor(async () => (await status()).polling.processedUpdates > before, "disabled second bot Group");
-    assert.equal((await status()).conversation.accepted, 0);
-    assert.equal(host.agentCalls().length, 0);
-    assert.equal(fake.callsFor("sendMessage", "fake-group-b").length, 0);
-    assert.match(await apply("Disable Group"), /Disabled Group/);
-    assert.equal((await policy(BOT_A)).enabled, false);
-});
-
-test("a Group the operator disabled stays off, even with a Binding", async () => {
-    const fake = new FakeMultiZalo();
-    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
-    await fake.start();
-    const enconvo = new FakeEnconvoNative();
-    const host = makeHost();
-    const transport = new FakeMediaTransport();
-    const groupMediaUrl = "https://files.example.test/real-group.png";
-    transport.set(groupMediaUrl, { body: pngBytes() });
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-groups-disabled-"));
-    let harness: MultiHarness | null = null;
-    try {
-        harness = await startMultiHarness({ fake, enconvo, host, dataDir, media: mediaOptions(host, transport) });
-        await pairOwner(harness, fake, enconvo);
-        assert.equal((await bindConversation(harness, { chatId: PRIVATE_CHAT, projectId: "proj-alpha", chatType: "PRIVATE" })).status, 200);
-        assert.equal((await bindConversation(harness, { chatId: GROUP_1, projectId: "proj-alpha", chatType: "GROUP" })).status, 200);
-        assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_1, enabled: false })).status, 200);
-        assert.equal((await harness.call({ action: "group/get", botId: BOT_A, chatId: GROUP_1 })).body.enabled, false);
-        const before = (await statusFor(harness)).polling.processedUpdates;
-        fake.enqueue(
-            TOKEN_A,
-            groupMediaEvent({
-                text: "hello real group",
-                fromId: OWNER_A,
-                chatId: GROUP_1,
-                messageId: "m-real-group-1",
-                mentions: [{ id: BOT_A, isBot: true }],
-                media: { kind: "image", url: groupMediaUrl, fileName: "real-group.png" },
-            }),
-        );
-        await waitFor(async () => (await statusFor(harness!)).polling.processedUpdates >= before + 1, "group update rejected");
-        await new Promise((resolve) => setTimeout(resolve, 80));
-        assert.equal(transport.requests.length, 0);
-        assert.equal(host.agentCalls().length, 0);
-        assert.equal(fake.callsFor("sendMessage", TOKEN_A).length, 0);
-        assert.equal(fake.callsFor("sendPhoto", TOKEN_A).length, 0);
-        assert.equal(fake.callsFor("sendFile", TOKEN_A).length, 0);
-        assert.equal((await statusFor(harness)).conversation.accepted, 0);
-    } finally {
-        if (harness) await harness.stop().catch(() => {});
-        await fake.close();
-        fs.rmSync(dataDir, { recursive: true, force: true });
-    }
-});
-
-test("an enabled Group answers the owner normally without whole-Group source clearance", async (t) => {
+test("any Group answers the owner's mention without setup or whole-Group source clearance", async (t) => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
     await fake.start();
@@ -550,9 +365,7 @@ test("an enabled Group answers the owner normally without whole-Group source cle
     });
     await pairOwner(harness, fake, enconvo);
     assert.equal((await harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled: true })).status, 200);
-    assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_1, enabled: true })).status, 200);
     assert.equal((await bindConversation(harness, { chatId: GROUP_2, projectId: "proj-alpha", chatType: "GROUP", cleared: [] })).status, 200);
-    assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_2, enabled: true })).status, 200);
     host.agentAnswerOverride = () => "Payroll summary for Jane";
     for (const chatId of [GROUP_1, GROUP_2]) {
         fake.enqueue(TOKEN_A, groupMediaEvent({ text: "payroll?", fromId: OWNER_A, chatId, messageId: "ask-" + chatId,
@@ -562,40 +375,3 @@ test("an enabled Group answers the owner normally without whole-Group source cle
     }
 });
 
-test("the owner's first mention enables a new Group, but a Group the operator disabled stays off", async (t) => {
-    const fake = new FakeMultiZalo();
-    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
-    await fake.start();
-    const enconvo = new FakeEnconvoNative();
-    const host = makeHost();
-    const harness = await startMultiHarness({ fake, enconvo, host });
-    t.after(async () => {
-        await harness.stop();
-        await fake.close();
-        fs.rmSync(harness.dataDir, { recursive: true, force: true });
-    });
-    await pairOwner(harness, fake, enconvo);
-    assert.equal((await harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled: true })).status, 200);
-    const processed = async () => (await statusFor(harness)).polling.processedUpdates;
-    let before = await processed();
-    fake.enqueue(TOKEN_A, groupMediaEvent({ text: "passive", fromId: OWNER_A, chatId: GROUP_1, messageId: "passive-1" }));
-    fake.enqueue(TOKEN_A, groupMediaEvent({ text: "intruder", fromId: "someone-else", chatId: GROUP_1, messageId: "intruder-1",
-        mentions: [{ id: BOT_A, isBot: true }] }));
-    await waitFor(async () => (await processed()) >= before + 2, "unaddressed and intruder traffic");
-    assert.equal((await harness.call({ action: "group/get", botId: BOT_A, chatId: GROUP_1 })).body.enabled, false);
-    fake.enqueue(TOKEN_A, groupMediaEvent({ text: "hello", fromId: OWNER_A, chatId: GROUP_1, messageId: "first-1",
-        mentions: [{ id: BOT_A, isBot: true }] }));
-    await waitFor(() => messagesTo(fake, GROUP_1).length > 0, "reply after first owner mention");
-    assert.equal(messagesTo(fake, GROUP_1).length, 1);
-    assert.equal((await harness.call({ action: "group/get", botId: BOT_A, chatId: GROUP_1 })).body.enabled, true);
-
-    assert.equal((await harness.call({ action: "group/set", botId: BOT_A, chatId: GROUP_2, enabled: false })).status, 200);
-    before = await processed();
-    fake.enqueue(TOKEN_A, groupMediaEvent({ text: "hello", fromId: OWNER_A, chatId: GROUP_2, messageId: "disabled-1",
-        mentions: [{ id: BOT_A, isBot: true }] }));
-    await waitFor(async () => (await processed()) > before, "disabled Group mention");
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.equal(messagesTo(fake, GROUP_2).length, 0);
-    assert.equal((await harness.call({ action: "group/get", botId: BOT_A, chatId: GROUP_2 })).body.enabled, false);
-    assert.equal(host.agentCalls().length, 1);
-});

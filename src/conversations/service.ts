@@ -441,51 +441,14 @@ export class ConversationService {
         }).catch(() => false);
     }
 
-    async groupPolicy(botId: string, chatId: string): Promise<string[] | null> {
-        if (!this.standard || this.groupsMode !== "enabled") return null;
-        return this.standard.groupPolicy(botId, chatId).catch(() => null);
+    /** Groups are always on for the verified owner; leaving the Group is how access ends (ADR 0007). */
+    groupAllowed(): boolean {
+        return this.standard !== null && this.standard !== undefined && this.groupsMode === "enabled";
     }
 
-    /**
-     * Group gate before retrieval, result and delivery: the Group must still be enabled for this bot.
-     * Groups are owner-only, so no whole-Group source clearance is required (ADR 0007).
-     */
-    async groupBlocker(botId: string, chatId: string): Promise<ConversationBlocker | null> {
-        if (!await this.groupPolicy(botId, chatId)) return blocker("group_disabled", "Group access is disabled.");
-        return null;
-    }
-
-    /** Enables a Group the operator never configured, on the verified owner's first mention or reply. */
-    async enableGroupOnFirstUse(botId: string, chatId: string): Promise<boolean> {
-        if (!this.standard || this.groupsMode !== "enabled") return false;
-        if (await this.standard.groupConfigured(botId, chatId).catch(() => true)) return false;
-        return this.setGroup(botId, chatId, true, []);
-    }
-
-    async setGroup(botId: string, chatId: string, enabled: boolean, sources: string[]): Promise<boolean> {
-        const standard = this.standard;
-        if (!standard || (enabled && this.groupsMode !== "enabled")) return false;
-        return this.serialize(botId, async () => {
-            const cleared = [...new Set(sources.map(source => source.trim()))].sort();
-            const previous = await standard.groupPolicy(botId, chatId);
-            if (JSON.stringify(previous) === JSON.stringify(enabled ? cleared : null)) {
-                // Record an explicit disable so a later owner mention cannot re-enable the Group.
-                if (!enabled && !(await standard.groupConfigured(botId, chatId))) await standard.saveGroup(botId, chatId, false, []);
-                return true;
-            }
-            if (previous) await standard.saveGroup(botId, chatId, false, []);
-            this.invalidateContext?.(botId, chatId, this.now());
-            await standard.invalidate(botId, chatId);
-            const bindings = await this.store.load(botId);
-            const binding = bindings.find(entry => entry.botId === botId && entry.chatId === chatId);
-            if (binding?.chatType === "GROUP" && binding.hostSessionId) {
-                await this.store.save(botId, bindings.map(entry => entry === binding ? {
-                    ...entry, hostSessionId: null, generation: entry.generation + 1, updatedAt: this.now(),
-                } : entry));
-            }
-            if (enabled) await standard.saveGroup(botId, chatId, true, cleared);
-            return true;
-        }).catch(() => false);
+    /** Group gate before retrieval, result and delivery. */
+    async groupBlocker(_botId: string, _chatId: string): Promise<ConversationBlocker | null> {
+        return this.groupAllowed() ? null : blocker("group_disabled", "Group access is disabled.");
     }
 
     async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
@@ -502,11 +465,11 @@ export class ConversationService {
         if (requestedChatType === "GROUP" && this.groupsMode !== "enabled") {
             return {
                 ok: false,
-                blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
             };
         }
         if (requestedChatType !== "PRIVATE" && requestedChatType !== "GROUP") {
-            return { ok: false, blocker: blocker("chat_type_unsupported", "Group bindings are disabled.") };
+            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private or Group bindings are supported.") };
         }
         let groupCleared: string[] | null = null;
         if (requestedChatType === "GROUP") {
@@ -802,7 +765,7 @@ export class ConversationService {
         }
         if (binding.chatType === "GROUP") {
             if (this.groupsMode !== "enabled") {
-                return blocked("groups_disabled", "Group bindings stay disabled until real Group access is verified.");
+                return blocked("groups_disabled", "Groups are disabled for this runtime.");
             }
             if (message.chat.type !== "GROUP") {
                 return blocked("chat_type_mismatch", "The Group Binding cannot be used by a private chat.");
@@ -1353,12 +1316,8 @@ export class ConversationService {
             }
             const noticeReply = input.itemKind === "notice";
             if (input.chatType === "GROUP" || binding?.chatType === "GROUP") {
-                if (!(await this.groupPolicy(botId, chatId))) {
+                if (!this.groupAllowed()) {
                     return { ok: false, blocker: blocker("group_disabled", "Group access is disabled.") };
-                }
-                if (!noticeReply && input.agentKey) {
-                    const denial = await this.groupBlocker(botId, chatId);
-                    if (denial) return { ok: false, blocker: denial };
                 }
             }
             const unboundCommandSnapshot =
@@ -1412,7 +1371,7 @@ export class ConversationService {
                 if (binding.chatType === "GROUP" && this.groupsMode !== "enabled") {
                     return {
                         ok: false,
-                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                        blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
                     };
                 }
                 return { ok: true };
@@ -1453,7 +1412,7 @@ export class ConversationService {
                 if (this.groupsMode !== "enabled") {
                     return {
                         ok: false,
-                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                        blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
                     };
                 }
                 if (!binding.group) {

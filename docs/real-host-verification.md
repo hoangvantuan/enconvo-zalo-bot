@@ -43,10 +43,10 @@ Run only with a test bot and controlled owner account. This scenario is independ
 
 The readiness gate is superseded by [ADR 0007](adr/0007-owner-only-groups-without-clearance.md): Groups are owner-only and no whole-Group source clearance applies. With a real bot in one test Group, check:
 
-1. In a new Group, the owner's first mention gets a reply without any setup; an owner reply to a bot message also gets one reply.
+1. In a Group the bot was just added to, an owner mention gets a reply without any setup; an owner reply to a bot message also gets one reply.
 2. Passive owner messages, other members and text that only imitates a mention get no reply.
-3. Disabling the Group stops further replies there; private chat keeps working.
+3. Removing the bot from the Group stops replies there; private chat keeps working.
 
 ## What is already covered by isolated tests
 
-The automated suite uses fake Zalo and Enconvo boundaries for private text, clarifications, maintenance, media intake/safety/expiry, contextual image/PDF processing, multipart delivery/reconciliation, simulated Groups, whole-Group source policy, event accounting and redacted diagnostics. It does not prove real host encryption/staging/vision/OCR, real Zalo webhook payload fields or multipart limits, real Group eligibility or provider behavior.
+The automated suite uses fake Zalo and Enconvo boundaries for private text, clarifications, maintenance, media intake/safety/expiry, contextual image/PDF processing, multipart delivery/reconciliation, owner-only Groups (mention or reply), event accounting and redacted diagnostics. It does not prove real host encryption/staging/vision/OCR, real Zalo webhook payload fields or multipart limits, real Group eligibility or provider behavior.

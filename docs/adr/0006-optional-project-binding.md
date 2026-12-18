@@ -1,5 +1,7 @@
 # Separate bot access from Project selection
 
+Group disclosure safeguards and Group enabling are superseded in part by [ADR 0007](0007-owner-only-groups-without-clearance.md).
+
 Accepted. This supersedes the mandatory Binding in [ADR 0005](0005-conversation-project-binding.md), not its owner verification, group rollout or disclosure safeguards. Requiring a Project merely to authorize a conversation prevented ordinary Enconvo chats.
 
 ## Access and sessions

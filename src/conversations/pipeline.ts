@@ -249,8 +249,7 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "not_addressed" });
                 return "ignored";
             }
-            if (!(await this.conversations.groupPolicy(botId, message.chat.id)) &&
-                !(await this.conversations.enableGroupOnFirstUse(botId, message.chat.id))) {
+            if (!this.conversations.groupAllowed()) {
                 this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";
             }
@@ -1830,7 +1829,7 @@ export class ConversationPipeline {
         }
         if (binding ? binding.chatType !== "GROUP" || binding.revision !== item.bindingRevision ||
             binding.generation !== item.bindingGeneration : item.projectId !== "" || item.bindingRevision !== 0) return;
-        if (!(await this.conversations.groupPolicy(item.botId, item.chatId))) return;
+        if (!this.conversations.groupAllowed()) return;
         try {
             await this.sendMessage({
                 botId: item.botId,
