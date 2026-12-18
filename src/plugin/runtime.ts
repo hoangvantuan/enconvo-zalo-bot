@@ -23,11 +23,12 @@ import type {
     ZaloBotApp,
 } from "../pairing/index.ts";
 import { createZaloBotMultiRuntime } from "../pairing/multi-bot.ts";
+import { PLUGIN_ID } from "./id.ts";
 
 /** Official Zalo Bot Platform API base (https://bot.zapps.me/docs/apis/getMe/). */
 export const DEFAULT_ZALO_BOT_BASE_URL = "https://bot-api.zaloplatforms.com";
 
-export const ZALO_BOT_RUNTIME_SLOT = "__enconvo_zalo_bot_plugin_runtime__";
+export const ZALO_BOT_RUNTIME_SLOT = `__enconvo_${PLUGIN_ID}_plugin_runtime__`;
 
 export interface ZaloBotPluginRuntimeOptions {
     /** Enconvo native adapters, or a service double in tests. */
@@ -85,7 +86,7 @@ function runtimeSlot(): RuntimeSlot {
 
 /** Default lease directory used by the plugin server process. */
 export function resolveZaloBotPairingDataDir(homeDir = os.homedir()): string {
-    return path.join(homeDir, ".config", "enconvo", ".support", "zalo_bot", "pairing");
+    return path.join(homeDir, ".config", "enconvo", ".support", PLUGIN_ID, "pairing");
 }
 
 /**
@@ -287,7 +288,7 @@ function readBundleStamp(): string | undefined {
         const dir =
             typeof __filename === "string" && __filename.length > 0
                 ? path.dirname(__filename)
-                : path.join(os.homedir(), ".config", "enconvo", "extension", "zalo_bot");
+                : path.join(os.homedir(), ".config", "enconvo", "extension", PLUGIN_ID);
         const stat = fs.statSync(path.join(dir, "operator.js"));
         return `${stat.mtimeMs}:${stat.size}`;
     } catch {

@@ -26,12 +26,7 @@ Contributions are welcome. Keep changes small, focused, and verified before open
    npm run validate
    ```
 
-5. To test the plugin build without overwriting or reloading your running Enconvo installation, use an isolated `HOME`:
-
-   ```sh
-   HOME=/tmp/zalo-bot-build ENCONVO_LOCAL_API_BASE=http://127.0.0.1:42040 npm run build
-   rm -rf /tmp/zalo-bot-build
-   ```
+5. To verify the build without overwriting your production `zalo_bot` installation, run `npm run build:check` (scratch `HOME`) or install a separate dev copy side-by-side with `npm run build:dev` (`ZALO_BOT_PLUGIN_TAG=dev` → `zalo_bot_dev`, using a separate Zalo test bot).
 
 ## Safety rules
 

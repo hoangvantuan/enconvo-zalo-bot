@@ -1,4 +1,5 @@
 import os from "node:os";
+import { PLUGIN_ID } from "../plugin/id.ts";
 import path from "node:path";
 import { NativeAPI, environment } from "@enconvo/api";
 import { PLUGIN_VERSION } from "./version.ts";
@@ -66,7 +67,7 @@ export function getWorkerStateFilePath(): string {
     const supportPath =
         typeof environment.supportPath === "string" && environment.supportPath.trim()
             ? environment.supportPath.trim()
-            : path.join(os.homedir(), ".config", "enconvo", ".support", "zalo_bot");
+            : path.join(os.homedir(), ".config", "enconvo", ".support", PLUGIN_ID);
     return path.join(supportPath, "compatibility-state.json");
 }
 

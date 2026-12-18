@@ -3,6 +3,7 @@ import dns from "node:dns/promises";
 import fs from "node:fs";
 import path from "node:path";
 
+import { PLUGIN_ID } from "../plugin/id.ts";
 import type { EnconvoNativeApi } from "../pairing/enconvo-adapters.ts";
 
 export type MediaKind = "image" | "document";
@@ -572,7 +573,7 @@ export class MediaVault {
     }
 
     private async loadKey(): Promise<Buffer> {
-        const keyName = "zalo_bot:media_key";
+        const keyName = `${PLUGIN_ID}:media_key`;
         const stored = await this.native.KV.get(keyName, null);
         if (typeof stored === "string" && stored.length > 0) {
             const plain = String(await this.native.EncryptUtils.decrypt(stored));

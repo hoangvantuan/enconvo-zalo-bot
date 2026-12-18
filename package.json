@@ -63,6 +63,9 @@
   },
   "scripts": {
     "build": "enconvo plugin build",
+    "build:dev": "ZALO_BOT_PLUGIN_TAG=dev node scripts/build-plugin.mjs",
+    "build:tag": "node scripts/build-plugin.mjs",
+    "build:check": "node scripts/build-plugin.mjs --check",
     "dev": "enconvo plugin build --dev",
     "validate": "enconvo plugin validate",
     "typecheck": "tsc --noEmit",
