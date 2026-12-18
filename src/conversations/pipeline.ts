@@ -237,10 +237,6 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
                 return "ignored";
             }
-            if (!(await this.conversations.groupPolicy(botId, message.chat.id))) {
-                this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
-                return "ignored";
-            }
             const mentioned =
                 Array.isArray(message.mentions) &&
                 message.mentions.some((entry) => entry && entry.id === botId && entry.isBot === true);
@@ -251,6 +247,11 @@ export class ConversationPipeline {
                 message.replyTo.isBot === true;
             if (!mentioned && !replied) {
                 this.log("warn", "group_message_rejected", { botId, code: "not_addressed" });
+                return "ignored";
+            }
+            if (!(await this.conversations.groupPolicy(botId, message.chat.id)) &&
+                !(await this.conversations.enableGroupOnFirstUse(botId, message.chat.id))) {
+                this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";
             }
         } else if (message.chat.id !== owner.chatId) {

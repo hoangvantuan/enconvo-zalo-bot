@@ -455,13 +455,24 @@ export class ConversationService {
         return null;
     }
 
+    /** Enables a Group the operator never configured, on the verified owner's first mention or reply. */
+    async enableGroupOnFirstUse(botId: string, chatId: string): Promise<boolean> {
+        if (!this.standard || this.groupsMode !== "enabled") return false;
+        if (await this.standard.groupConfigured(botId, chatId).catch(() => true)) return false;
+        return this.setGroup(botId, chatId, true, []);
+    }
+
     async setGroup(botId: string, chatId: string, enabled: boolean, sources: string[]): Promise<boolean> {
         const standard = this.standard;
         if (!standard || (enabled && this.groupsMode !== "enabled")) return false;
         return this.serialize(botId, async () => {
             const cleared = [...new Set(sources.map(source => source.trim()))].sort();
             const previous = await standard.groupPolicy(botId, chatId);
-            if (JSON.stringify(previous) === JSON.stringify(enabled ? cleared : null)) return true;
+            if (JSON.stringify(previous) === JSON.stringify(enabled ? cleared : null)) {
+                // Record an explicit disable so a later owner mention cannot re-enable the Group.
+                if (!enabled && !(await standard.groupConfigured(botId, chatId))) await standard.saveGroup(botId, chatId, false, []);
+                return true;
+            }
             if (previous) await standard.saveGroup(botId, chatId, false, []);
             this.invalidateContext?.(botId, chatId, this.now());
             await standard.invalidate(botId, chatId);

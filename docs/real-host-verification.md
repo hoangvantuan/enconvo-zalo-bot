@@ -43,7 +43,7 @@ Run only with a test bot and controlled owner account. This scenario is independ
 
 The readiness gate is superseded by [ADR 0007](adr/0007-owner-only-groups-without-clearance.md): Groups are owner-only and no whole-Group source clearance applies. With a real bot in one test Group, check:
 
-1. An owner mention and an owner reply to a bot message each get one reply in that Group.
+1. In a new Group, the owner's first mention gets a reply without any setup; an owner reply to a bot message also gets one reply.
 2. Passive owner messages, other members and text that only imitates a mention get no reply.
 3. Disabling the Group stops further replies there; private chat keeps working.
 

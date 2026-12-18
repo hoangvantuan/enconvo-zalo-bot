@@ -56,6 +56,11 @@ export class StandardSessions {
         return policy.cleared;
     }
 
+    /** True once the Group was ever enabled or disabled for this bot. */
+    async groupConfigured(botId: string, chatId: string): Promise<boolean> {
+        return await this.native.KV.get(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), null) !== null;
+    }
+
     async saveGroup(botId: string, chatId: string, enabled: boolean, cleared: string[]): Promise<void> {
         const encrypted = await this.native.EncryptUtils.encrypt(JSON.stringify({ botId, chatId, enabled, cleared }));
         await this.native.KV.set(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), String(encrypted));
