@@ -1023,20 +1023,6 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
     if ((raw.event_name === "message.image.received" || raw.event_name === "message.file.received") && !hasMedia) {
         return null;
     }
-    if (message.mentions !== undefined) {
-        if (!Array.isArray(message.mentions) || message.mentions.length > 20) return null;
-        for (const entry of message.mentions) {
-            if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.trim().length === 0 || typeof entry.is_bot !== "boolean") {
-                return null;
-            }
-        }
-    }
-    if (message.reply_to_message !== undefined) {
-        if (!isRecord(message.reply_to_message) || !isRecord(message.reply_to_message.from)) return null;
-        if (typeof message.reply_to_message.from.id !== "string" || typeof message.reply_to_message.from.is_bot !== "boolean") {
-            return null;
-        }
-    }
     const media = extractNormalizedMedia(raw.event_name, message);
     return {
         eventName: raw.event_name,
