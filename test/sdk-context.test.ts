@@ -20,6 +20,30 @@ const TOKEN_B = "secret-bot-token-sdk-multi-b-7c8d";
 const BOT_A = "bot-sdk-multi-a";
 const BOT_B = "bot-sdk-multi-b";
 
+function hasHostRuntimeSdk(): boolean {
+    if (process.env.ENCONVO_INSTALLED_API) return fs.existsSync(process.env.ENCONVO_INSTALLED_API);
+    try {
+        return fs.existsSync(
+            path.join(
+                os.userInfo().homedir,
+                ".config",
+                "enconvo",
+                "extension",
+                "node_modules",
+                "@enconvo",
+                "api",
+                "index.js",
+            ),
+        );
+    } catch {
+        return false;
+    }
+}
+
+const SKIP_WITHOUT_HOST_SDK = hasHostRuntimeSdk()
+    ? false
+    : "requires installed Enconvo desktop runtime SDK (~/.config/enconvo/extension/node_modules/@enconvo/api/index.js)";
+
 function resolveInstalledSdk(): string {
     const candidates: string[] = [];
     if (process.env.ENCONVO_INSTALLED_API) candidates.push(process.env.ENCONVO_INSTALLED_API);
@@ -118,7 +142,7 @@ function runIsolated(
     return JSON.parse(fs.readFileSync(options.resultFile, "utf8")) as Record<string, any>;
 }
 
-test("installed SDK route context runs built route bundles in a local API worker for pairing and restore", async () => {
+test("installed SDK route context runs built route bundles in a local API worker for pairing and restore", { skip: SKIP_WITHOUT_HOST_SDK }, async () => {
     const sdkPath = resolveInstalledSdk();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-sdk-context-"));
     const home = path.join(tempRoot, "home");
@@ -255,7 +279,7 @@ test("installed SDK route context runs built route bundles in a local API worker
     }
 });
 
-test("installed SDK loadCommandConfig decrypts declared bot_token but leaves undeclared dynamic bot keys sealed", async () => {
+test("installed SDK loadCommandConfig decrypts declared bot_token but leaves undeclared dynamic bot keys sealed", { skip: SKIP_WITHOUT_HOST_SDK }, async () => {
     const sdkPath = resolveInstalledSdk();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-sdk-manifest-"));
     const home = path.join(tempRoot, "home");
@@ -293,7 +317,7 @@ test("installed SDK loadCommandConfig decrypts declared bot_token but leaves und
     }
 });
 
-test("built routes run two fake bots in an isolated SDK worker, restore after worker restart, isolate listeners and disconnect while preserving the legacy bot", async () => {
+test("built routes run two fake bots in an isolated SDK worker, restore after worker restart, isolate listeners and disconnect while preserving the legacy bot", { skip: SKIP_WITHOUT_HOST_SDK }, async () => {
     const sdkPath = resolveInstalledSdk();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-sdk-multi-"));
     const home = path.join(tempRoot, "home");
@@ -416,7 +440,7 @@ test("built routes run two fake bots in an isolated SDK worker, restore after wo
     }
 });
 
-test("built routes fail closed when the dynamic scoped token key is removed and never fall back to the legacy bot token", async () => {
+test("built routes fail closed when the dynamic scoped token key is removed and never fall back to the legacy bot token", { skip: SKIP_WITHOUT_HOST_SDK }, async () => {
     const sdkPath = resolveInstalledSdk();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-sdk-multi-missing-"));
     const home = path.join(tempRoot, "home");
