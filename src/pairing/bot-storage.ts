@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 
+import { PLUGIN_ID } from "../plugin/id.ts";
 import type { EnconvoNativeApi } from "./enconvo-adapters.ts";
 
 /** Legacy single-bot keys; new per-bot storage never writes these slots. */
-export const LEGACY_STATE_KEY = "zalo_bot:state";
+export const LEGACY_STATE_KEY = `${PLUGIN_ID}:state`;
 export const LEGACY_TOKEN_KEY = "bot_token";
 export const LEGACY_LEASE_FILE = "polling-listener.lock";
 
 /** Encrypted registry that lists bots stored in their own scoped namespaces. */
-export const BOT_REGISTRY_KEY = "zalo_bot:registry";
+export const BOT_REGISTRY_KEY = `${PLUGIN_ID}:registry`;
 
 export function botStorageHash(botId: string): string {
     return createHash("sha256").update(botId).digest("hex").slice(0, 32);
@@ -16,7 +17,7 @@ export function botStorageHash(botId: string): string {
 
 /** KV key for one verified bot's encrypted persisted state. */
 export function botStateKey(botId: string): string {
-    return `zalo_bot:state:${botStorageHash(botId)}`;
+    return `${PLUGIN_ID}:state:${botStorageHash(botId)}`;
 }
 
 /** Preference key for one verified bot's encrypted token. */
@@ -31,7 +32,7 @@ export function botLeaseFileName(botId: string): string {
 
 /** KV key for one verified bot's encrypted conversation binding records. */
 export function botBindingsKey(botId: string): string {
-    return `zalo_bot:bindings:${botStorageHash(botId)}`;
+    return `${PLUGIN_ID}:bindings:${botStorageHash(botId)}`;
 }
 
 export interface BotRegistry {

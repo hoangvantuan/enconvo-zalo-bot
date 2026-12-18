@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 
 import { emptyState, normalizeState, serializeState, type StateStore } from "./state-store.ts";
+import { PLUGIN_ID } from "../plugin/id.ts";
 import type { OperatorStatus, PersistedState, ProtectedSettings, ZaloBotApp } from "./types.ts";
 
 /** Default Enconvo command key that owns the Zalo Bot preferences. */
-export const DEFAULT_ZALO_BOT_COMMAND_KEY = "zalo_bot|zalo_bot";
+export const DEFAULT_ZALO_BOT_COMMAND_KEY = `${PLUGIN_ID}|zalo_bot`;
 
 /**
  * Minimal shape of the Enconvo SDK APIs used by the pairing module. The host
@@ -82,7 +83,7 @@ export class EnconvoProtectedSettings implements ProtectedSettings {
         this.native = native;
         this.commandKey = options.commandKey ?? DEFAULT_ZALO_BOT_COMMAND_KEY;
         this.tokenKey = options.tokenKey ?? "bot_token";
-        this.guardKey = `zalo_bot:token_guard:${createHash("sha256").update(this.tokenKey).digest("hex").slice(0, 32)}`;
+        this.guardKey = `${PLUGIN_ID}:token_guard:${createHash("sha256").update(this.tokenKey).digest("hex").slice(0, 32)}`;
     }
 
     private isScopedToken(): boolean {
@@ -343,7 +344,7 @@ export class EnconvoKvStateStore implements StateStore {
 
     constructor(
         native: Pick<EnconvoNativeApi, "KV" | "EncryptUtils">,
-        key = "zalo_bot:state",
+        key = `${PLUGIN_ID}:state`,
     ) {
         this.native = native;
         this.key = key;
@@ -365,7 +366,7 @@ export class EnconvoKvStateStore implements StateStore {
 
 export function createEnconvoKvStateStore(
     native: Pick<EnconvoNativeApi, "KV" | "EncryptUtils">,
-    key = "zalo_bot:state",
+    key = `${PLUGIN_ID}:state`,
 ): EnconvoKvStateStore {
     return new EnconvoKvStateStore(native, key);
 }

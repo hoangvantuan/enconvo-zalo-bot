@@ -153,12 +153,15 @@ npm test
 npm run validate
 ```
 
-`npm run build` installs the built plugin into your running Enconvo instance and reloads it. To test a build without touching your live installation:
+To run a **dev** build side-by-side with the production `zalo_bot` (`@dist`) plugin on the same machine, set `ZALO_BOT_PLUGIN_TAG` (or use `build:dev`). Non-`prod` tags build from a temporary staging copy with an isolated plugin ID (`zalo_bot_<tag>`), routes (`zalo_bot_<tag>/*`), KV keys, preferences, runtime slot, and `.support/zalo_bot_<tag>` folder — always pair it with a separate Zalo test bot:
 
 ```sh
-HOME=/tmp/zalo-bot-build ENCONVO_LOCAL_API_BASE=http://127.0.0.1:42040 npm run build
-rm -rf /tmp/zalo-bot-build
+npm run build:dev                                   # installs zalo_bot_dev
+ZALO_BOT_PLUGIN_TAG=staging npm run build:tag       # installs zalo_bot_staging
+npm run build:check                                 # builds & validates prod in a scratch HOME
 ```
+
+`npm run build` installs the production `zalo_bot` ID directly into your running Enconvo instance and reloads it (used by CI and releases, where `ZALO_BOT_PLUGIN_TAG=prod`).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [CHANGELOG.md](CHANGELOG.md) for release history.
 

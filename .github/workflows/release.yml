@@ -34,6 +34,7 @@ jobs:
       - name: Build and validate in isolated HOME
         # enconvo plugin build installs into $HOME/.config/enconvo/extension/zalo_bot
         env:
+          ZALO_BOT_PLUGIN_TAG: prod
           ENCONVO_LOCAL_API_BASE: http://127.0.0.1:42040
         run: |
           export HOME="$RUNNER_TEMP/home"
