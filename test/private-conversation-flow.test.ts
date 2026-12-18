@@ -248,6 +248,32 @@ test("Binding changes preserve history but never resume an earlier Standard or P
     assert.equal(sendTexts(fake, TOKEN_A).length, 5);
 });
 
+for (const projectId of [undefined, "proj-alpha"]) test("disable during preparation prevents dispatch: " + (projectId ?? "Standard"), async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    const harness = await startMultiHarness({ fake, enconvo, host });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(harness.dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo, projectId });
+    const call = host.call.bind(host);
+    host.call = async (route, params) => {
+        const response = await call(route, params);
+        if (route === "api/search/create_chat_session") {
+            assert.equal((await harness.call({ action: "bots/disable", botId: BOT_A })).status, 200);
+        }
+        return response;
+    };
+    fake.enqueue(TOKEN_A, privateText("secret", OWNER_A, CHAT_A));
+    await waitFor(async () => host.agentCalls().length > 0 || (await harness.call({ action: "status", botId: BOT_A })).body.conversation.blocked > 0, "dispatch settled");
+    assert.equal(host.agentCalls().length, 0);
+});
+
 test("private Standard chat uses the selected Agent and native Memory without a Project", async (t) => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });

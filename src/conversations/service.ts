@@ -29,6 +29,7 @@ import { matchesSession, type StandardSessions } from "./standard.ts";
 export interface ConversationServiceOptions {
     invalidateContext?: (botId: string, chatId: string | null, now: number) => void;
     standard?: StandardSessions;
+    authorizes?: (botId: string, userId: string, chatId: string) => boolean;
     host: HostClient;
     store: BindingStore;
     now?: () => number;
@@ -386,6 +387,7 @@ async function resolveIsolation(
 export class ConversationService {
     private readonly invalidateContext?: ConversationServiceOptions["invalidateContext"];
     private readonly standard?: StandardSessions;
+    private readonly authorizes?: (botId: string, userId: string, chatId: string) => boolean;
     private readonly host: HostClient;
     private readonly store: BindingStore;
     private readonly now: () => number;
@@ -397,6 +399,7 @@ export class ConversationService {
     constructor(options: ConversationServiceOptions) {
         this.host = options.host;
         this.standard = options.standard;
+        this.authorizes = options.authorizes;
         this.invalidateContext = options.invalidateContext;
         this.store = options.store;
         this.now = options.now ?? Date.now;
@@ -454,11 +457,23 @@ export class ConversationService {
         return this.standard.groupPolicy(botId, chatId).catch(() => null);
     }
 
-    private async groupBlocker(botId: string, chatId: string, agentKey: string): Promise<ConversationBlocker | null> {
+    async groupBlocker(
+        botId: string, chatId: string, agentKey: string, projectId: string, sessionId: string,
+        output?: { phase: "result"; outcome: ConversationOutcome } |
+            { phase: "delivery"; text: string; fileName: string | null; sha256: string | null },
+    ): Promise<ConversationBlocker | null> {
         const cleared = await this.groupPolicy(botId, chatId);
         if (!cleared) return blocker("group_disabled", "Group access is disabled.");
-        const config = await this.host.call("enconvo/get_command_config", { commandKey: agentKey }).catch(() => null);
         const uncertain = blocker("group_source_not_cleared", "Whole-Group clearance could not be established.");
+        const audience = { botId, chatId, agentKey, projectId: projectId || null, sessionId, clearedKnowledgeBases: cleared };
+        if (output) {
+            try {
+                return await this.host.authorizeGroup?.({ ...audience, ...output }) === true ? null : uncertain;
+            } catch {
+                return uncertain;
+            }
+        }
+        const config = await this.host.call("enconvo/get_command_config", { commandKey: agentKey }).catch(() => null);
         if (!isRecord(config) || config.extensionName + "|" + config.commandName !== agentKey) return uncertain;
         const scope = unwrapValue(config.kb_scope);
         const web = unwrapValue(config.kb_web_on_miss);
@@ -467,7 +482,14 @@ export class ConversationService {
             const sources = unwrapValue(field);
             if (!Array.isArray(sources) || sources.some(id => typeof id !== "string" || !cleared.includes(id))) return uncertain;
         }
-        return null;
+        try {
+            const allowed = await this.host.authorizeGroup?.({
+                ...audience, phase: "retrieval", allSourcesIncludingMemory: true, config,
+            });
+            return allowed === true ? null : uncertain;
+        } catch {
+            return uncertain;
+        }
     }
 
     async setGroup(botId: string, chatId: string, enabled: boolean, sources: string[]): Promise<boolean> {
@@ -780,9 +802,12 @@ export class ConversationService {
             if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
             if (!route) return blocked("standard_unavailable", "No verified Standard session is available.");
             if (message.chat.type === "GROUP") {
-                const denial = await this.groupBlocker(botId, chatId, route.agentKey);
+                const denial = await this.groupBlocker(botId, chatId, route.agentKey, route.projectId, route.hostSessionId);
                 if (denial) return blocked(denial.code, denial.detail);
                 if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
+            }
+            if (this.authorizes && !this.authorizes(botId, ownerId, context.owner.chatId)) {
+                return blocked("owner_changed", "Bot access is no longer verified.");
             }
             const response = await this.host.call("agent/call", {
                 sessionId: route.hostSessionId, message: message.text,
@@ -977,6 +1002,10 @@ export class ConversationService {
         let effectiveMessage = message.text ?? "";
         let contextFiles: StagedContextFile[] = [];
         if (options?.contextBuilder) {
+            if (message.chat.type === "GROUP") {
+                const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
+                if (denial) return blocked(denial.code, denial.detail);
+            }
             let built: Awaited<ReturnType<NonNullable<typeof options.contextBuilder>>>;
             try {
                 built = await options.contextBuilder({ binding, sessionId: hostSessionId });
@@ -1040,10 +1069,13 @@ export class ConversationService {
             }
         }
         if (message.chat.type === "GROUP") {
-            const denial = await this.groupBlocker(botId, chatId, binding.agentKey);
+            const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
             if (denial) return blocked(denial.code, denial.detail);
         }
         if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
+        if (this.authorizes && !this.authorizes(botId, context.owner.userId, context.owner.chatId)) {
+            return blocked("owner_changed", "Bot access is no longer verified.");
+        }
         let callResponse: unknown;
         try {
             callResponse = await this.host.call("agent/call", {
@@ -1113,6 +1145,9 @@ export class ConversationService {
     ): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call/answer", {
@@ -1148,6 +1183,9 @@ export class ConversationService {
     async skipQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         try {
             await this.host.call("agent/call/stop", { sessionId: scope.hostSessionId });
         } catch {
@@ -1178,6 +1216,9 @@ export class ConversationService {
     async resumeEarlierTask(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call", {
@@ -1201,6 +1242,9 @@ export class ConversationService {
     async reconcileQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call/read", { sessionId: scope.hostSessionId, wait: false });
@@ -1252,6 +1296,9 @@ export class ConversationService {
     ): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call", {
@@ -1339,7 +1386,7 @@ export class ConversationService {
                     return { ok: false, blocker: blocker("group_disabled", "Group access is disabled.") };
                 }
                 if (!noticeReply && input.agentKey) {
-                    const denial = await this.groupBlocker(botId, chatId, input.agentKey);
+                    const denial = await this.groupBlocker(botId, chatId, input.agentKey, input.projectId, input.hostSessionId);
                     if (denial) return { ok: false, blocker: denial };
                 }
             }

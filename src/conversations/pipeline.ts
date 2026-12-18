@@ -1431,6 +1431,17 @@ export class ConversationPipeline {
         outcome: ConversationOutcome,
         pending: StoredPendingQuestion | null,
     ): Promise<void> {
+        if (row.chatType === "GROUP" && (outcome.status === "completed" || outcome.status === "question")) {
+            const denial = await this.conversations.groupBlocker(row.botId, row.chatId, outcome.agentKey,
+                outcome.projectId, outcome.hostSessionId, { phase: "result", outcome });
+            if (denial && this.store.getInbox(row.seq)?.status === "running") {
+                if (pending) this.store.clearPendingQuestions(row.botId, row.chatId, this.now());
+                const binding = await this.conversations.getBinding(row.botId, row.chatId);
+                await this.persistPluginReply(row, binding, "This result is withheld pending review in Enconvo.",
+                    denial.code, "notice");
+                return;
+            }
+        }
         const afterTurn = this.store.getInbox(row.seq);
         if (!afterTurn || afterTurn.status !== "running") return;
         const now = this.now();
@@ -1676,6 +1687,13 @@ export class ConversationPipeline {
             };
         }
         if (!recheck.ok) return { ok: false, code: recheck.blocker.code };
+        if (item.chatType === "GROUP" && item.itemKind === "answer") {
+            const denial = await this.conversations.groupBlocker(item.botId, item.chatId, item.agentKey,
+                item.projectId, item.hostSessionId, {
+                    phase: "delivery", text: item.text, fileName: item.mediaFileName, sha256: item.mediaSha256,
+                });
+            if (denial) return { ok: false, code: denial.code };
+        }
         return { ok: true, token };
     }
 

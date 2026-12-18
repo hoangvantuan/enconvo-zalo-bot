@@ -512,6 +512,23 @@ test("a legacy Binding resumes with native Memory and unchanged tool and source 
     assert.equal(host.memoryWrites.length, 1);
 });
 
+test("legacy Bindings cannot select conflicting Agents or execute ambiguous selections", async () => {
+    const host = hostWithTwoProjects();
+    const other = "other|chat_command";
+    host.setAgentConfig(other, { extensionName: "other", commandName: "chat_command" });
+    const store = createEnconvoKvBindingStore(new FakeEnconvoNative());
+    const service = new ConversationService({ host, store });
+    const first = { botId: BOT_A, chatId: "chat-1", projectId: "proj-alpha", agentKey: AGENT };
+    assert.equal((await service.setBinding(first)).ok, true);
+    assert.equal((await service.setBinding({ ...first, chatId: "chat-2", agentKey: other })).ok, false);
+    const [binding] = await store.load(BOT_A);
+    await store.save(BOT_A, [binding!, { ...binding!, chatId: "chat-2", agentKey: other }]);
+    const result = await service.handleMessage(normalizedMessage("secret", OWNER_A, "chat-1"),
+        ownerContext(BOT_A, OWNER_A, "chat-1"));
+    assert.equal(result.status, "blocked");
+    assert.equal(host.agentCalls().length, 0);
+});
+
 test("simulated Group Binding accepts native Memory with cleared sources", async () => {
     const host = hostWithTwoProjects();
     host.setAgentConfig(AGENT, { enable_memory: true, memory_write: true });

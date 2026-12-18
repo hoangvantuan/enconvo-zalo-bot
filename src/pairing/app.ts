@@ -789,6 +789,8 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
             await queue;
         },
         isEnabled: () => state.enabled,
+        authorizes: (botId, userId, chatId) => state.enabled && state.bot?.id === botId &&
+            state.owner?.userId === userId && state.owner.chatId === chatId,
         async getAuthorizationSnapshot() {
             return { bot: state.bot, owner: state.enabled ? state.owner : null };
         },

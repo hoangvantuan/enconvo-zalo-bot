@@ -121,6 +121,7 @@ export interface ZaloBotApp {
     handleWebhookRequest(request: Request): Promise<Response>;
     close(): Promise<void>;
     isEnabled?(): boolean;
+    authorizes?(botId: string, userId: string, chatId: string): boolean;
     getAuthorizationSnapshot?(): Promise<{ bot: VerifiedBot | null; owner: OwnerRecord | null }>;
     getProtectedToken?(): Promise<string | null>;
 }

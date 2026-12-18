@@ -104,6 +104,8 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   host: options.host,
                   invalidateContext: (botId, chatId, now) => store.invalidateContext(botId, chatId, now),
                   standard: new StandardSessions(options.native, options.host),
+                  authorizes: (botId, userId, chatId) =>
+                      (this.scopedApps.get(botId) ?? this.legacyApp)?.authorizes?.(botId, userId, chatId) === true,
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
                   timeZone: options.timeZone,
