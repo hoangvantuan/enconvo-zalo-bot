@@ -133,5 +133,22 @@ test("native bot settings list the existing bot and add a distinct verified bot"
     await waitFor(() => harness.agentCalls.length >= 2, "rotated credentials work");
     assert.deepEqual(harness.agentCalls.map(call => call.message.text), ["still working", "after edit"]);
     assert.equal((await status("second")).owner.userId, "owner-second");
+    const chat = command.preferences.find(item => item.title === "Conversation ID");
+    const project = command.preferences.find(item => item.title === "Project ID");
+    assert.ok(chat && project);
+    async function bind(label: string, projectId?: string) {
+        const choice = operation!.data!.find(item => item.title === label);
+        assert.ok(choice);
+        return JSON.stringify(await settings(new Request("http://local", { method: "POST", body: JSON.stringify({
+            [target!.name]: "second", [operation!.name]: choice.value,
+            [chat!.name]: "shared", [project!.name]: projectId,
+        }) })));
+    }
+    assert.equal((await harness.call({ action: "agent/set", botId: "second", agentKey, enabled: true })).status, 200);
+    assert.match(await bind("Remove Project Binding"), /Removed/);
+    assert.match(await bind("Set Project Binding", "missing"), /Could not/);
+    assert.match(await bind("Set Project Binding", "project"), /Bound/);
+    const second = await harness.call({ action: "binding/get", botId: "second", chatId: "shared" });
+    assert.equal(second.body.binding.projectId, "project");
     await waitFor(() => fake.callsFor("sendMessage", "rotated").length > 0, "edited bot delivers");
 });

@@ -27,6 +27,7 @@ import type { StagedContextFile } from "./media.ts";
 import type { StandardSessions } from "./standard.ts";
 
 export interface ConversationServiceOptions {
+    invalidateContext?: (botId: string, chatId: string, now: number) => void;
     standard?: StandardSessions;
     host: HostClient;
     store: BindingStore;
@@ -383,6 +384,7 @@ async function resolveIsolation(
 }
 
 export class ConversationService {
+    private readonly invalidateContext?: ConversationServiceOptions["invalidateContext"];
     private readonly standard?: StandardSessions;
     private readonly host: HostClient;
     private readonly store: BindingStore;
@@ -395,6 +397,7 @@ export class ConversationService {
     constructor(options: ConversationServiceOptions) {
         this.host = options.host;
         this.standard = options.standard;
+        this.invalidateContext = options.invalidateContext;
         this.store = options.store;
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
@@ -424,12 +427,19 @@ export class ConversationService {
         const botId = typeof input.botId === "string" ? input.botId.trim() : "";
         const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
         const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
-        const agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
+        let agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
         const workspaceId =
             typeof input.workspaceId === "string" && input.workspaceId.trim() ? input.workspaceId.trim() : undefined;
         if (!botId) return { ok: false, blocker: blocker("bot_id_required", "A verified bot id is required.") };
         if (!chatId) return { ok: false, blocker: blocker("chat_id_required", "A chat id is required.") };
         if (!projectId) return { ok: false, blocker: blocker("project_id_required", "A Project id is required.") };
+        if (this.standard) {
+            const selected = await this.standard.load(botId).catch(() => undefined);
+            if (selected === undefined || (selected && agentKey && selected.agentKey !== agentKey)) {
+                return { ok: false, blocker: blocker("agent_unavailable", "Check the bot's selected Agent.") };
+            }
+            agentKey ||= selected?.agentKey ?? "";
+        }
         if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
             return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
         }
@@ -464,7 +474,7 @@ export class ConversationService {
             groupCleared = [...new Set(normalized)];
         }
 
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             const isolation = await resolveIsolation(
                 this.host,
                 { workspaceId, projectId, agentKey },
@@ -527,6 +537,7 @@ export class ConversationService {
                   )
                 : [...bindings, binding];
             try {
+                if (targetChanged) this.invalidateContext?.(botId, chatId, now);
                 await this.store.save(botId, next);
             } catch {
                 return {
@@ -551,7 +562,7 @@ export class ConversationService {
         if (!commandMessageId.trim()) {
             return { ok: false, blocker: blocker("reset_id_required", "A reset command id is required.") };
         }
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -592,7 +603,7 @@ export class ConversationService {
 
     async getBinding(botId: string, chatId: string): Promise<ConversationBinding | null> {
         if (!botId || !chatId) return null;
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             try {
                 const bindings = await this.store.load(botId);
                 return bindings.find((entry) => entry.botId === botId && entry.chatId === chatId) ?? null;
@@ -613,11 +624,13 @@ export class ConversationService {
 
     async removeBinding(botId: string, chatId: string): Promise<boolean> {
         if (!botId.trim() || !chatId.trim()) return false;
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             try {
                 const bindings = await this.store.load(botId);
                 const next = bindings.filter((entry) => !(entry.botId === botId && entry.chatId === chatId));
                 if (next.length === bindings.length) return false;
+                this.invalidateContext?.(botId, chatId, this.now());
+                await this.standard?.invalidate(botId, chatId);
                 await this.store.save(botId, next);
                 return true;
             } catch {
@@ -630,6 +643,7 @@ export class ConversationService {
         message: NormalizedInboundMessage,
         context: AuthorizedMessageContext,
         options?: {
+            isCurrent?: () => boolean;
             contextBuilder?: (input: {
                 binding: ConversationBinding;
                 sessionId: string;
@@ -661,11 +675,10 @@ export class ConversationService {
         if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
         if (!chatId) return blocked("chat_id_required", "A chat id is required.");
 
-        const lockKey = `${botId}\u0000${chatId}`;
         let bindings: ConversationBinding[];
         let binding: ConversationBinding | undefined;
         try {
-            const loaded = await this.serialize(lockKey, async () => {
+            const loaded = await this.serialize(botId, async () => {
                 const current = await this.store.load(botId);
                 return {
                     current,
@@ -695,6 +708,7 @@ export class ConversationService {
                 return { botId, chatId, projectId: "", agentKey: settings.agentKey, hostSessionId,
                     bindingRevision: 0, bindingGeneration: 0 };
             }).catch(() => null);
+            if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
             if (!route) return blocked("standard_unavailable", "No verified Standard session is available.");
             const response = await this.host.call("agent/call", {
                 sessionId: route.hostSessionId, message: message.text,
@@ -833,7 +847,7 @@ export class ConversationService {
             );
         }
 
-        const stillCurrent = await this.serialize(lockKey, async () => {
+        const stillCurrent = await this.serialize(botId, async () => {
             try {
                 const currentBindings = await this.store.load(botId);
                 const current = currentBindings.find(
@@ -860,7 +874,7 @@ export class ConversationService {
         const saveSessionIfNeeded = async (): Promise<boolean> => {
             if (!bindingsToSave) return true;
             try {
-                const saved = await this.serialize(lockKey, async () => {
+                const saved = await this.serialize(botId, async () => {
                     const currentBindings = await this.store.load(botId);
                     const current = currentBindings.find(
                         (entry) => entry.botId === botId && entry.chatId === chatId,
@@ -869,6 +883,7 @@ export class ConversationService {
                         !current ||
                         current.revision !== binding.revision ||
                         current.generation !== binding.generation ||
+                        (options?.isCurrent && !options.isCurrent()) ||
                         current.hostSessionId !== null
                     ) {
                         return false;
@@ -940,6 +955,18 @@ export class ConversationService {
             };
         }
 
+        if (options?.contextBuilder) {
+            const verified = await resolveIsolation(this.host, binding);
+            if (!verified.ok) return blocked(verified.blocker.code, verified.blocker.detail);
+            if (!samePermissions(verified.value.permissions, binding.permissions)) {
+                return blocked("permissions_changed", "Agent permissions changed during staging.");
+            }
+            const stored = await this.host.call("api/search/get_chat_session", { sessionId: hostSessionId });
+            if (!isRecord(stored) || !this.sessionMatches(stored, binding, hostSessionId)) {
+                return blocked("session_changed", "The host session changed during staging.");
+            }
+        }
+        if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
         let callResponse: unknown;
         try {
             callResponse = await this.host.call("agent/call", {
@@ -966,6 +993,9 @@ export class ConversationService {
         }
         if (!isRecord(callResponse)) {
             return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+        }
+        if (callResponse.sessionId !== hostSessionId || callResponse.newChat === true) {
+            return blocked("session_isolation_unproven", "The answer did not confirm the Project session.", true);
         }
         const interpreted = interpretAgentResponse(callResponse, {
             botId,
@@ -1205,7 +1235,7 @@ export class ConversationService {
         if (!botId || !chatId) {
             return { ok: false, blocker: blocker("binding_missing", "The delivery has no bound conversation.") };
         }
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -1386,7 +1416,7 @@ export class ConversationService {
 
     private sessionMatches(session: Record<string, any>, binding: ConversationBinding, sessionId: string): boolean {
         const storedSessionId = typeof session.sessionId === "string" ? session.sessionId : typeof session.id === "string" ? session.id : "";
-        if (storedSessionId !== sessionId) return false;
+        if (storedSessionId !== sessionId || (session.id !== undefined && session.id !== sessionId)) return false;
         if (session.projectId !== binding.projectId) return false;
         const agentKey = `${String(session.extensionName ?? "")}|${String(session.commandName ?? "")}`;
         return agentKey === binding.agentKey;

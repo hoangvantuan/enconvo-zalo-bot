@@ -78,8 +78,22 @@
             { "title": "Add bot", "value": "add" },
             { "title": "Edit connection", "value": "edit" },
             { "title": "Enable bot", "value": "enable" },
-            { "title": "Disable bot", "value": "disable" }
+            { "title": "Disable bot", "value": "disable" },
+            { "title": "Set Project Binding", "value": "bind" },
+            { "title": "Remove Project Binding", "value": "unbind" }
           ]
+        },
+        {
+          "name": "conversation_id",
+          "type": "textfield",
+          "title": "Conversation ID",
+          "description": "Exact chat ID for the selected bot. Changing its Binding starts a fresh session."
+        },
+        {
+          "name": "project_id",
+          "type": "textfield",
+          "title": "Project ID",
+          "description": "Required to set a Binding. Uses the bot's selected Agent."
         },
         {
           "name": "connection_token",

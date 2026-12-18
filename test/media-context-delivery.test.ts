@@ -89,6 +89,88 @@ function listDeliveries(harness: MultiHarness): Promise<any> {
     return harness.call({ action: "delivery/list", botId: BOT_A }).then((result) => result.body);
 }
 
+test("a failed attachment cannot retry after restoring the same Project and restarting", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.Media2A" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = makeHost();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-retry-"));
+    const media = mediaOptions(host, new FakeMediaTransport());
+    let harness = await startMultiHarness({ fake, enconvo, host, dataDir, media });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, fake, enconvo);
+    host.agentCallOverride = params => ({
+        sessionId: params.sessionId, agent: AGENT, status: "done", answer: "old reply",
+        attachments: [{ fileName: "old.png", mimeType: "image/png",
+            dataBase64: Buffer.from(pngBytes(12, 12, 0, "OLD")).toString("base64") }],
+    });
+    fake.sendMediaBehavior = () => ({ httpStatus: 400 });
+    fake.enqueue(TOKEN_A, privateText("send image", OWNER_A, CHAT_A, "Owner", "retry-old"));
+    await waitFor(async () => (await listDeliveries(harness)).deliveries[1]?.status === "failed", "failed upload");
+    const scope = { botId: BOT_A, chatId: CHAT_A };
+    assert.equal((await harness.call({ ...scope, action: "binding/remove" })).body.removed, true);
+    assert.equal((await harness.call({ ...scope, action: "binding/set", projectId: "proj-alpha", agentKey: AGENT })).status, 200);
+    await harness.stop();
+    harness = await startMultiHarness({ fake, enconvo, host, dataDir, media });
+    await harness.startup();
+    const retry = await harness.call({ action: "delivery/reconcile", botId: BOT_A, messageId: "retry-old",
+        chunkIndex: 1, outcome: "not_delivered" });
+    assert.equal(retry.status, 409);
+    assert.match(retry.body.error, /session_changed|binding_changed/);
+    assert.equal(fake.callsFor("sendPhoto", TOKEN_A).length, 1);
+    assert.equal(host.agentCalls().length, 1);
+});
+
+test("removing and restoring a Binding during staging discards the old attachment and session", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.Media2A" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = makeHost();
+    const transport = new FakeMediaTransport();
+    const url = "https://files.example.test/old.png";
+    transport.set(url, { body: pngBytes(14, 10, 0, "OLD") });
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-stale-media-"));
+    const media = mediaOptions(host, transport);
+    const gate = Promise.withResolvers<void>();
+    const stage = media.contextHost!.stageContextFiles.bind(media.contextHost);
+    media.contextHost!.stageContextFiles = async input => {
+        const result = await stage(input);
+        await gate.promise;
+        return result;
+    };
+    let harness = await startMultiHarness({ fake, enconvo, host, dataDir, media });
+    t.after(async () => {
+        gate.resolve();
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, fake, enconvo);
+    fake.enqueue(TOKEN_A, privateMediaEvent({ text: "old task", fromId: OWNER_A, chatId: CHAT_A,
+        messageId: "m-old", kind: "image", url, fileName: "old.png" }));
+    await waitFor(() => host.stagedContextFiles.length === 1, "staging");
+    const scope = { botId: BOT_A, chatId: CHAT_A };
+    assert.equal((await harness.call({ ...scope, action: "binding/remove" })).body.removed, true);
+    assert.equal((await harness.call({ ...scope, action: "binding/set", projectId: "proj-alpha", agentKey: AGENT })).status, 200);
+    gate.resolve();
+    await harness.stop();
+    assert.equal(host.agentCalls().length, 0);
+    assert.deepEqual(sentTexts(fake), []);
+    harness = await startMultiHarness({ fake, enconvo, host, dataDir, media });
+    await harness.startup();
+    fake.enqueue(TOKEN_A, privateText("fresh request", OWNER_A, CHAT_A));
+    await waitFor(() => sentTexts(fake).length === 1, "fresh answer");
+    assert.equal(host.agentCalls()[0]?.params.message, "fresh request");
+    assert.equal(host.stagedContextFiles.length, 1);
+    assert.equal(host.createdSessionIds.length, 2);
+});
+
 test("treats caption and image as one turn, asks for task when absent, and resumes staged context after restart", async () => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.Media2A" });

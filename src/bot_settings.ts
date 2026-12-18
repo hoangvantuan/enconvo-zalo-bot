@@ -3,12 +3,26 @@ import { PLUGIN_ID } from "./plugin/id.ts";
 
 export default async function main(request: Request): Promise<EnconvoResponse> {
     try {
-        const { bot_action: action, selected_bot: botId, connection_token: token } = await request.json();
+        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id } = await request.json();
         if (!action || action === "list") {
             const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
             const choices = await response.json();
             if (!response.ok || !Array.isArray(choices)) throw new Error();
             return EnconvoResponse.text(choices.length ? choices.map(item => item.title).join("\n") : "No bots configured. Choose Add bot.");
+        }
+        if (action === "bind" || action === "unbind") {
+            if (!botId) return EnconvoResponse.text("Select a bot in settings first.");
+            const chatId = conversation_id?.trim();
+            const projectId = project_id?.trim();
+            if (!chatId || (action === "bind" && !projectId)) return EnconvoResponse.text("Check the conversation and Project IDs.");
+            const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", {
+                botId, chatId, ...(action === "bind" ? { action: "binding/set", projectId } : { action: "binding/remove" }),
+            });
+            const result = await response.json();
+            if (!response.ok || result.error || (action === "bind" ? result.binding?.projectId !== projectId : !result.removed)) {
+                return EnconvoResponse.text("Could not change Binding. Check the selected Agent and destination.");
+            }
+            return EnconvoResponse.text(action === "bind" ? "Bound conversation to Project." : "Removed Project Binding.");
         }
         if (action === "enable" || action === "disable") {
             if (!botId) return EnconvoResponse.text("Select a bot in settings first.");

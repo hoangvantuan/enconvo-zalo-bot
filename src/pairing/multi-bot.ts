@@ -96,9 +96,13 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             fetchImpl: options.fetchImpl,
             requestTimeoutMs: options.requestTimeoutMs,
         });
+        const store = new SqliteConversationStore(
+            options.inboxPath ?? path.join(options.dataDir, "state", "conversations.sqlite"),
+        );
         this.conversations = options.host
             ? new ConversationService({
                   host: options.host,
+                  invalidateContext: (botId, chatId, now) => store.invalidateContext(botId, chatId, now),
                   standard: new StandardSessions(options.native, options.host),
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
@@ -107,9 +111,6 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
               })
             : null;
         if (this.conversations) {
-            const store = new SqliteConversationStore(
-                options.inboxPath ?? path.join(options.dataDir, "state", "conversations.sqlite"),
-            );
             this.pipeline = new ConversationPipeline({
                 store,
                 conversations: this.conversations,

@@ -55,6 +55,11 @@ export class StandardSessions {
         return true;
     }
 
+    async invalidate(botId: string, chatId: string): Promise<void> {
+        const settings = await this.load(botId);
+        if (settings?.session?.chatId === chatId) await this.save({ ...settings, session: undefined });
+    }
+
     private matches(value: Record<string, unknown>, sessionId: string, agentKey: string): boolean {
         return value?.projectId === null && (value.sessionId ?? value.id) === sessionId &&
             (value.id === undefined || value.id === sessionId) &&

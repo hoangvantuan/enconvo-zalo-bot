@@ -742,6 +742,7 @@ export class ConversationPipeline {
         const pending = this.store.getActivePendingQuestion(row.botId, row.chatId);
         if (pending) {
             const scoped = await this.pendingScopeIsCurrent(row, pending);
+            if (this.store.getInbox(row.seq)?.status !== "running") return;
             if (!scoped) {
                 const now = this.now();
                 this.store.clearPendingQuestions(row.botId, row.chatId, now, "scope_mismatch");
@@ -779,6 +780,7 @@ export class ConversationPipeline {
         blockCode: string | null = null,
         itemKind: "answer" | "command" | "notice" = "command",
     ): Promise<void> {
+        if (this.store.getInbox(row.seq)?.status !== "running") return;
         const chunks = splitUnicodeText(text, 2000);
         this.store.savePluginReply(row.seq, this.routingForRow(row, binding), chunks, this.now(), blockCode, itemKind);
         if (blockCode) {
@@ -905,12 +907,14 @@ export class ConversationPipeline {
         auth: AuthorizationSnapshot,
         overrides?: { text?: string; attachments?: StoredAttachment[] },
     ): Promise<void> {
+        const isCurrent = () => this.store.getInbox(row.seq)?.status === "running";
+        if (!isCurrent()) return;
         const storedAttachments = this.store.getAttachmentsForMessage(row.botId, row.messageId);
         let selectedAttachments = overrides?.attachments ?? storedAttachments;
         let effectiveText = overrides?.text ?? row.text ?? "";
         if (selectedAttachments.length > 0) {
             const validated = await this.validateAttachmentsForRow(row, selectedAttachments);
-            if (!validated.ok) return;
+            if (!validated.ok || !isCurrent()) return;
             const binding = validated.binding;
             if (effectiveText.trim().length === 0) {
                 const refs = selectedAttachments.map((entry) => entry.attachmentRef);
@@ -933,6 +937,7 @@ export class ConversationPipeline {
                     chatId: row.chatId,
                     binding,
                 });
+                if (!isCurrent()) return;
                 if (selection.kind === "ambiguous") {
                     await this.askAttachmentChoice(row, binding, selection.candidates);
                     return;
@@ -972,6 +977,7 @@ export class ConversationPipeline {
                 const attachmentsForTurn = selectedAttachments;
                 const baseText = effectiveText;
                 outcome = await this.conversations.handleMessage(message, context, {
+                    isCurrent,
                     contextBuilder: async ({ binding, sessionId }) => {
                         const built = await media.buildTurnContext({
                             baseText,
@@ -989,7 +995,7 @@ export class ConversationPipeline {
                     },
                 });
             } else {
-                outcome = await this.conversations.handleMessage(message, context);
+                outcome = await this.conversations.handleMessage(message, context, { isCurrent });
             }
         } catch {
             outcome = {
@@ -1003,9 +1009,10 @@ export class ConversationPipeline {
                 agentCalled: false,
             };
         }
+        if (!isCurrent()) return;
         if (outcome.status === "completed" && selectedAttachments.length > 0 && this.media) {
             const binding = await this.conversations.getBinding(row.botId, row.chatId);
-            if (binding) {
+            if (binding && isCurrent()) {
                 this.media.recordContext({
                     botId: row.botId,
                     chatId: row.chatId,
@@ -1687,11 +1694,13 @@ export class ConversationPipeline {
                 if (!this.media) throw new Error("media_transport_unavailable");
                 const bytes = await this.media.readCipherFile(item.mediaCipherFile);
                 if (!bytes) throw new Error("media_payload_missing");
+                const refreshed = await this.authorizeDelivery(item);
+                if (!refreshed.ok) return this.withholdItem(item, refreshed.code);
                 const sender = item.mediaKind === "image" ? this.sendPhoto : this.sendFile;
                 if (!sender) throw new Error("media_transport_unavailable");
                 result = await sender({
                     botId: item.botId,
-                    token: authorized.token,
+                    token: refreshed.token,
                     chatId: item.chatId,
                     bytes,
                     fileName: item.mediaFileName ?? (item.mediaKind === "image" ? "image.jpg" : "document.pdf"),
