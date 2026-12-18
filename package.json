@@ -8,6 +8,24 @@
   "author": "hoangvantuan",
   "icon": "icon.png",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hoangvantuan/enconvo-zalo-bot.git"
+  },
+  "homepage": "https://github.com/hoangvantuan/enconvo-zalo-bot#readme",
+  "bugs": {
+    "url": "https://github.com/hoangvantuan/enconvo-zalo-bot/issues"
+  },
+  "keywords": [
+    "enconvo",
+    "enconvo-plugin",
+    "zalo",
+    "zalo-bot",
+    "chatbot"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "type": "module",
   "minAppVersion": "2.5.12",
   "categories": [

@@ -1,4 +1,7 @@
 node_modules/
+dist/
+coverage/
+skills/schemas.json
 .DS_Store
 .env
 .env.*
