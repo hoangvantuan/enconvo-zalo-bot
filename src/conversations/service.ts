@@ -24,10 +24,10 @@ import type {
 } from "./types.ts";
 import type { StagedContextFile } from "./media.ts";
 
-import type { StandardSessions } from "./standard.ts";
+import { matchesSession, type StandardSessions } from "./standard.ts";
 
 export interface ConversationServiceOptions {
-    invalidateContext?: (botId: string, chatId: string, now: number) => void;
+    invalidateContext?: (botId: string, chatId: string | null, now: number) => void;
     standard?: StandardSessions;
     host: HostClient;
     store: BindingStore;
@@ -419,8 +419,34 @@ export class ConversationService {
     }
 
     async setAgent(botId: string, agentKey: string, enabled: boolean): Promise<boolean> {
-        if (!this.standard) return false;
-        return this.serialize(botId, () => this.standard!.select(botId, agentKey, enabled)).catch(() => false);
+        const standard = this.standard;
+        if (!standard) return false;
+        return this.serialize(botId, async () => {
+            const selected = await standard.load(botId);
+            const bindings = await this.store.load(botId);
+            const changed = (selected && selected.agentKey !== agentKey) || bindings.some(row => row.agentKey !== agentKey);
+            if (!changed) return standard.select(botId, agentKey, enabled);
+            const next: ConversationBinding[] = [];
+            const now = this.now();
+            for (const binding of bindings) {
+                const resolved = await resolveIsolation(this.host, {
+                    workspaceId: binding.workspaceId, projectId: binding.projectId, agentKey,
+                });
+                if (!resolved.ok || (binding.chatType === "GROUP" &&
+                    !groupSourcesCleared(resolved.value.permissions, binding.group?.clearedKnowledgeBases ?? []))) return false;
+                next.push({
+                    ...binding, agentKey, permissions: resolved.value.permissions,
+                    revision: binding.revision + 1, generation: binding.generation + 1,
+                    hostSessionId: null, lastResetCommandId: null, updatedAt: now,
+                });
+            }
+            if (next.length) await this.store.save(botId, next);
+            const saved = await standard.select(botId, agentKey, enabled, () => {
+                this.invalidateContext?.(botId, null, now);
+            }).catch(() => false);
+            if (!saved && next.length) await this.store.save(botId, bindings);
+            return saved;
+        }).catch(() => false);
     }
 
     async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
@@ -433,16 +459,6 @@ export class ConversationService {
         if (!botId) return { ok: false, blocker: blocker("bot_id_required", "A verified bot id is required.") };
         if (!chatId) return { ok: false, blocker: blocker("chat_id_required", "A chat id is required.") };
         if (!projectId) return { ok: false, blocker: blocker("project_id_required", "A Project id is required.") };
-        if (this.standard) {
-            const selected = await this.standard.load(botId).catch(() => undefined);
-            if (selected === undefined || (selected && agentKey && selected.agentKey !== agentKey)) {
-                return { ok: false, blocker: blocker("agent_unavailable", "Check the bot's selected Agent.") };
-            }
-            agentKey ||= selected?.agentKey ?? "";
-        }
-        if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
-            return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
-        }
         const requestedChatType = input.chatType === undefined ? "PRIVATE" : input.chatType;
         if (requestedChatType === "GROUP" && this.groupsMode !== "simulated") {
             return {
@@ -475,6 +491,16 @@ export class ConversationService {
         }
 
         return this.serialize(botId, async () => {
+            if (this.standard) {
+                const selected = await this.standard.load(botId).catch(() => undefined);
+                if (selected === undefined || (selected && agentKey && selected.agentKey !== agentKey)) {
+                    return { ok: false, blocker: blocker("agent_unavailable", "Check the bot's selected Agent.") };
+                }
+                agentKey ||= selected?.agentKey ?? "";
+            }
+            if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
+                return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
+            }
             const isolation = await resolveIsolation(
                 this.host,
                 { workspaceId, projectId, agentKey },
@@ -817,8 +843,7 @@ export class ConversationService {
             }
             if (
                 !isRecord(createResponse) ||
-                createResponse.projectId !== binding.projectId ||
-                !this.commandMatches(createResponse, isolation.value)
+                !this.sessionMatches(createResponse, binding, sessionId)
             ) {
                 return blocked(
                     "session_placement_mismatch",
@@ -1406,19 +1431,7 @@ export class ConversationService {
         });
     }
 
-    private commandMatches(
-        session: Record<string, any>,
-        expected: { extensionName: string; commandName: string },
-    ): boolean {
-        if (typeof session.extensionName !== "string" || typeof session.commandName !== "string") return false;
-        return session.extensionName === expected.extensionName && session.commandName === expected.commandName;
-    }
-
     private sessionMatches(session: Record<string, any>, binding: ConversationBinding, sessionId: string): boolean {
-        const storedSessionId = typeof session.sessionId === "string" ? session.sessionId : typeof session.id === "string" ? session.id : "";
-        if (storedSessionId !== sessionId || (session.id !== undefined && session.id !== sessionId)) return false;
-        if (session.projectId !== binding.projectId) return false;
-        const agentKey = `${String(session.extensionName ?? "")}|${String(session.commandName ?? "")}`;
-        return agentKey === binding.agentKey;
+        return matchesSession(session, sessionId, binding.agentKey, binding.projectId);
     }
 }

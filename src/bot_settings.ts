@@ -3,12 +3,25 @@ import { PLUGIN_ID } from "./plugin/id.ts";
 
 export default async function main(request: Request): Promise<EnconvoResponse> {
     try {
-        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id } = await request.json();
+        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key } = await request.json();
         if (!action || action === "list") {
             const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
             const choices = await response.json();
             if (!response.ok || !Array.isArray(choices)) throw new Error();
             return EnconvoResponse.text(choices.length ? choices.map(item => item.title).join("\n") : "No bots configured. Choose Add bot.");
+        }
+        if (action === "agent") {
+            if (!botId?.trim()) return EnconvoResponse.text("Select a bot in settings first.");
+            const agentKey = agent_key?.trim();
+            if (!agentKey) return EnconvoResponse.text("Enter an Agent key.");
+            const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", {
+                botId, action: "agent/set", agentKey, enabled: true,
+            });
+            const result = await response.json();
+            if (!response.ok || result.botId !== botId || result.enabled !== true) {
+                return EnconvoResponse.text("Could not select Agent. Check the Agent key and Project destinations.");
+            }
+            return EnconvoResponse.text("Selected Agent " + agentKey + " for " + botId + ".");
         }
         if (action === "bind" || action === "unbind") {
             if (!botId) return EnconvoResponse.text("Select a bot in settings first.");

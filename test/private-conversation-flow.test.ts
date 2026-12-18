@@ -102,8 +102,8 @@ async function pairAndBind(
     assert.equal(binding.status, 200, JSON.stringify(binding.body));
 }
 
-for (const result of ["reply", "Clarification"]) {
-    test("late " + result + " cannot restore an old session after returning to the same Project", async (t) => {
+for (const destination of ["Project", "Agent"]) for (const result of ["reply", "Clarification"]) {
+    test("late " + result + " cannot restore an old session after returning to the same " + destination, async (t) => {
         const fake = new FakeMultiZalo();
         fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
         await fake.start();
@@ -126,8 +126,15 @@ for (const result of ["reply", "Clarification"]) {
         }
         fake.enqueue(TOKEN_A, privateText("old summary", OWNER_A, CHAT_A));
         await waitFor(() => host.agentCalls().length === 1, "old turn started");
-        assert.equal((await harness.call({ ...scope, action: "binding/remove" })).body.removed, true);
-        assert.equal((await harness.call({ ...scope, action: "binding/set", agentKey: AGENT, projectId: "proj-alpha" })).status, 200);
+        if (destination === "Agent") {
+            host.setAgentConfig("other|chat", { extensionName: "other", commandName: "chat" });
+            for (const agentKey of ["other|chat", AGENT]) {
+                assert.equal((await harness.call({ action: "agent/set", botId: BOT_A, agentKey, enabled: true })).status, 200);
+            }
+        } else {
+            assert.equal((await harness.call({ ...scope, action: "binding/remove" })).body.removed, true);
+            assert.equal((await harness.call({ ...scope, action: "binding/set", agentKey: AGENT, projectId: "proj-alpha" })).status, 200);
+        }
         gate.resolve();
         await harness.stop();
         host.agentQuestionOverride = undefined;
@@ -140,6 +147,38 @@ for (const result of ["reply", "Clarification"]) {
         assert.equal(host.calls.some(call => call.route === "agent/call/answer"), false);
     });
 }
+
+for (const mode of ["Standard", "Project"]) test("changing Agent retires queued " + mode + " requests before restart", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-agent-"));
+    let harness = await startMultiHarness({ fake, enconvo, host, dataDir, inboxProcessing: "paused" });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo });
+    if (mode === "Project") {
+        assert.equal((await harness.call({ action: "binding/set", botId: BOT_A, chatId: CHAT_A, projectId: "proj-beta" })).status, 200);
+    }
+    fake.enqueue(TOKEN_A, privateText("old " + mode, OWNER_A, CHAT_A));
+    await waitFor(async () => (await statusFor(harness, BOT_A)).conversation.accepted === 1, "queued");
+    host.setAgentConfig("other|chat", { extensionName: "other", commandName: "chat" });
+    const selection = { action: "agent/set", botId: BOT_A, agentKey: "other|chat", enabled: true };
+    assert.equal((await harness.call(selection)).status, 200);
+    fake.enqueue(TOKEN_A, privateText("new request", OWNER_A, CHAT_A));
+    await waitFor(async () => (await statusFor(harness, BOT_A)).polling.processedUpdates >= 3, "accepted after change");
+    assert.equal((await harness.call(selection)).status, 200);
+    await harness.stop();
+    harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+    await harness.startup();
+    await waitFor(() => host.answeredTurns.some(turn => turn.message === "new request"), "new request");
+    assert.deepEqual(host.answeredTurns.map(turn => turn.message), ["new request"]);
+});
 
 test("queued turns cannot cross a Binding change and restart", async (t) => {
     const fake = new FakeMultiZalo();
@@ -242,6 +281,36 @@ test("private Standard chat uses the selected Agent and native Memory without a 
     await waitFor(() => sendTexts(fake, TOKEN_A).length === 2, "resumed Standard reply");
     assert.equal(host.answeredTurns[2]!.sessionId, host.answeredTurns[0]!.sessionId);
     assert.equal(host.createdSessionIds.length, 2);
+});
+
+for (const mode of ["Standard", "Project"]) test(mode + " refuses conflicting host session and runtime Agent identities", async (t) => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithTwoProjects();
+    const call = host.call.bind(host);
+    let conflict: Record<string, string> = { runtimeCommandKey: "other|agent" };
+    host.call = async <T>(route: string, params?: Record<string, unknown>): Promise<T> => {
+        const result = await call<T>(route, params);
+        return route === "api/search/create_chat_session" ? { ...result, ...conflict } : result;
+    };
+    const harness = await startMultiHarness({ fake, enconvo, host });
+    t.after(async () => {
+        await harness.stop();
+        await fake.close();
+        fs.rmSync(harness.dataDir, { recursive: true, force: true });
+    });
+    await pairAndBind(harness, { botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, fake, enconvo,
+        projectId: mode === "Project" ? "proj-alpha" : undefined });
+    fake.enqueue(TOKEN_A, privateText("wrong runtime", OWNER_A, CHAT_A));
+    await waitFor(() => harness.outcomes.length === 1, "runtime check");
+    assert.equal(host.agentCalls().length, 0);
+    conflict = { id: "wrong-session" };
+    fake.enqueue(TOKEN_A, privateText("wrong session", OWNER_A, CHAT_A));
+    await waitFor(() => harness.outcomes.length === 2, "session check");
+    assert.equal(host.agentCalls().length, 0);
+    assert.equal(sendTexts(fake, TOKEN_A).length, 0);
 });
 
 test("private Standard chat withholds answers for a different session or Agent", async (t) => {

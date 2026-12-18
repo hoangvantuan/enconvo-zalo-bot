@@ -79,9 +79,16 @@
             { "title": "Edit connection", "value": "edit" },
             { "title": "Enable bot", "value": "enable" },
             { "title": "Disable bot", "value": "disable" },
+            { "title": "Select Agent", "value": "agent" },
             { "title": "Set Project Binding", "value": "bind" },
             { "title": "Remove Project Binding", "value": "unbind" }
           ]
+        },
+        {
+          "name": "agent_key",
+          "type": "textfield",
+          "title": "Agent key",
+          "description": "Use extension|command with Select Agent. Changing Agent starts fresh sessions for all chats on the selected bot."
         },
         {
           "name": "conversation_id",

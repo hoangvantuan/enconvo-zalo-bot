@@ -3,6 +3,17 @@ import type { HostClient } from "../compatibility/types.ts";
 import type { EnconvoNativeApi } from "../pairing/enconvo-adapters.ts";
 import { botStateKey } from "../pairing/bot-storage.ts";
 
+export function matchesSession(
+    value: Record<string, unknown>, sessionId: string, agentKey: string, projectId: string | null,
+): boolean {
+    const [extensionName, commandName] = agentKey.split("|");
+    return value?.projectId === projectId &&
+        (value.sessionId === undefined ? value.id : value.sessionId) === sessionId &&
+        (value.id === undefined || value.id === sessionId) &&
+        value.extensionName === extensionName && value.commandName === commandName &&
+        (value.runtimeCommandKey === undefined || value.runtimeCommandKey === agentKey);
+}
+
 interface PrivateSession {
     chatId: string;
     ownerId: string;
@@ -48,9 +59,10 @@ export class StandardSessions {
         return { extensionName, commandName };
     }
 
-    async select(botId: string, agentKey: string, enabled: boolean): Promise<boolean> {
+    async select(botId: string, agentKey: string, enabled: boolean, beforeSave?: () => void): Promise<boolean> {
         const previous = await this.load(botId);
         if (!(await this.agent(agentKey))) return false;
+        beforeSave?.();
         await this.save({ botId, agentKey, enabled, session: previous?.agentKey === agentKey ? previous.session : undefined });
         return true;
     }
@@ -60,16 +72,10 @@ export class StandardSessions {
         if (settings?.session?.chatId === chatId) await this.save({ ...settings, session: undefined });
     }
 
-    private matches(value: Record<string, unknown>, sessionId: string, agentKey: string): boolean {
-        return value?.projectId === null && (value.sessionId ?? value.id) === sessionId &&
-            (value.id === undefined || value.id === sessionId) &&
-            value.extensionName + "|" + value.commandName === agentKey;
-    }
-
     async verify(settings: Settings, sessionId: string): Promise<boolean> {
         if (!settings.enabled || settings.session?.sessionId !== sessionId || !(await this.agent(settings.agentKey))) return false;
         const stored = await this.host.call<Record<string, unknown>>("api/search/get_chat_session", { sessionId });
-        return this.matches(stored, sessionId, settings.agentKey);
+        return matchesSession(stored, sessionId, settings.agentKey, null);
     }
 
     async open(settings: Settings, chatId: string, ownerId: string): Promise<string | null> {
@@ -83,7 +89,7 @@ export class StandardSessions {
         const created = await this.host.call<Record<string, unknown>>("api/search/create_chat_session", {
             sessionId, ...agent, title: "Zalo Bot: " + settings.botId + " / " + chatId, status: "idle",
         });
-        if (!this.matches(created, sessionId, settings.agentKey)) return null;
+        if (!matchesSession(created, sessionId, settings.agentKey, null)) return null;
         const next = { ...settings, session: { chatId, ownerId, sessionId } };
         if (!(await this.verify(next, sessionId))) return null;
         await this.save(next);
