@@ -542,12 +542,16 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         }
         if (request.method === "POST" && pathname === "/operator/bots/enable") {
             return serialize(async () => {
-                if (!state.enabled) await persistDraft(draft => { draft.enabled = true; });
+                const enable = async () => {
+                    if (!state.enabled) await persistDraft(draft => { draft.enabled = true; });
+                };
                 if (state.pollingDesired && !polling.isRunning) {
                     const token = await settings.getToken().catch(() => null);
                     if (!token || !state.bot) return json(409, { error: "token_not_configured" });
-                    const result = await polling.start(token);
+                    const result = await polling.start(token, enable);
                     if (!result.ok) return json(409, { error: result.reason });
+                } else {
+                    await enable();
                 }
                 return json(200, { enabled: true });
             });

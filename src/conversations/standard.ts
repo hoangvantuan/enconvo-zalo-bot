@@ -74,16 +74,15 @@ export class StandardSessions {
         return { extensionName, commandName };
     }
 
-    async select(botId: string, agentKey: string, enabled: boolean, beforeSave?: () => void): Promise<boolean> {
-        const previous = await this.load(botId);
+    async select(botId: string, agentKey: string, enabled: boolean, previous: Settings | null, beforeSave?: () => void): Promise<boolean> {
         if (!(await this.agent(agentKey))) return false;
         beforeSave?.();
         await this.save({ botId, agentKey, enabled, sessions: previous?.agentKey === agentKey ? previous.sessions : [] });
         return true;
     }
 
-    async invalidate(botId: string, chatId: string): Promise<void> {
-        const settings = await this.load(botId);
+    async invalidate(botId: string, chatId: string, current?: Settings): Promise<void> {
+        const settings = current ?? await this.load(botId);
         if (settings?.sessions?.some(entry => entry.chatId === chatId)) {
             await this.save({ ...settings, sessions: settings.sessions.filter(entry => entry.chatId !== chatId) });
         }

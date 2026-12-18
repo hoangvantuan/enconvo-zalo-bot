@@ -714,6 +714,7 @@ test("Group settings enable only the selected bot and do not require a Project",
         }) })));
     };
     const policy = async (botId: string) => (await harness.call({ action: "group/get", botId, chatId: GROUP_1 })).body;
+    assert.equal(JSON.stringify(await policy(BOT_A)).includes(GROUP_1), false);
     assert.equal((await policy(BOT_A)).enabled, false);
     assert.match(await apply("Enable Group"), /Enabled Group/);
     assert.equal((await policy(BOT_A)).enabled, true);

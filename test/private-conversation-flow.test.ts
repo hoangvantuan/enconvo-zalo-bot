@@ -307,6 +307,11 @@ test("private Standard chat uses the selected Agent and native Memory without a 
     await waitFor(() => sendTexts(fake, TOKEN_A).length === 2, "resumed Standard reply");
     assert.equal(host.answeredTurns[2]!.sessionId, host.answeredTurns[0]!.sessionId);
     assert.equal(host.createdSessionIds.length, 2);
+    fake.enqueue(TOKEN_A, privateText("/new", OWNER_A, CHAT_A, "Owner A", "standard-reset"));
+    fake.enqueue(TOKEN_A, privateText("fresh", OWNER_A, CHAT_A, "Owner A", "standard-3"));
+    await waitFor(() => sendTexts(fake, TOKEN_A).length === 3, "fresh Standard reply");
+    assert.notEqual(host.answeredTurns[3]!.sessionId, host.answeredTurns[0]!.sessionId);
+    assert.equal(host.createdSessionIds.length, 3);
 });
 
 for (const mode of ["Standard", "Project"]) test(mode + " refuses conflicting host session and runtime Agent identities", async (t) => {

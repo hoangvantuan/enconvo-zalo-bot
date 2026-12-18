@@ -541,7 +541,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                 if (!saved) return json(409, { error: "group_settings_unavailable" });
             }
             const policy = await this.conversations.groupPolicy(botId, chatId);
-            return json(200, { botId, chatId, enabled: !!policy, groupClearedKnowledgeBases: policy ?? [] });
+            return json(200, { botId, enabled: !!policy, groupClearedKnowledgeBases: policy ?? [] });
         }
         if (pathname === "/operator/agent/set") {
             if (typeof params.agentKey !== "string" || typeof params.enabled !== "boolean") {

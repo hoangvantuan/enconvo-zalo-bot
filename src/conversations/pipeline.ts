@@ -892,7 +892,7 @@ export class ConversationPipeline {
         if (pending.ownerUserId !== row.ownerUserId || pending.ownerChatId !== row.ownerChatId) return false;
         if (row.chatType !== "GROUP" && pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
         const binding = await this.conversations.getBinding(row.botId, row.chatId);
-        if (!binding) return row.chatType === "GROUP" && !pending.projectId && !!pending.hostSessionId;
+        if (!binding) return !pending.projectId && !!pending.hostSessionId;
         if (binding.projectId !== pending.projectId || binding.agentKey !== pending.agentKey) return false;
         if (binding.revision !== pending.bindingRevision || binding.generation !== pending.bindingGeneration) return false;
         if (pending.kind === "attachment") {

@@ -428,7 +428,7 @@ export class ConversationService {
             const selected = await standard.load(botId);
             const bindings = await this.store.load(botId);
             const changed = (selected && selected.agentKey !== agentKey) || bindings.some(row => row.agentKey !== agentKey);
-            if (!changed) return standard.select(botId, agentKey, enabled);
+            if (!changed) return standard.select(botId, agentKey, enabled, selected);
             const next: ConversationBinding[] = [];
             const now = this.now();
             for (const binding of bindings) {
@@ -444,7 +444,7 @@ export class ConversationService {
                 });
             }
             if (next.length) await this.store.save(botId, next);
-            const saved = await standard.select(botId, agentKey, enabled, () => {
+            const saved = await standard.select(botId, agentKey, enabled, selected, () => {
                 this.invalidateContext?.(botId, null, now);
             }).catch(() => false);
             if (!saved && next.length) await this.store.save(botId, bindings);
@@ -592,6 +592,9 @@ export class ConversationService {
                     blocker: blocker("binding_store_unavailable", "Stored bindings could not be read."),
                 };
             }
+            if (bindings.some(entry => entry.agentKey !== agentKey)) {
+                return { ok: false, blocker: blocker("agent_unavailable", "Change the Agent for the whole bot first.") };
+            }
             const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const now = this.now();
             const groupJson = groupCleared === null ? null : JSON.stringify([...groupCleared].sort());
@@ -644,7 +647,7 @@ export class ConversationService {
         botIdInput: string,
         chatIdInput: string,
         commandMessageId: string,
-    ): Promise<{ ok: true; binding: ConversationBinding } | { ok: false; blocker: ConversationBlocker }> {
+    ): Promise<{ ok: true; binding: ConversationBinding | null } | { ok: false; blocker: ConversationBlocker }> {
         const botId = botIdInput.trim();
         const chatId = chatIdInput.trim();
         if (!botId || !chatId) {
@@ -665,6 +668,17 @@ export class ConversationService {
             }
             const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             if (!existing) {
+                if (this.standard) {
+                    try {
+                        const settings = await this.standard.load(botId);
+                        if (settings?.enabled) {
+                            await this.standard.invalidate(botId, chatId, settings);
+                            return { ok: true, binding: null };
+                        }
+                    } catch {
+                        return { ok: false, blocker: blocker("standard_unavailable", "The Standard session could not be reset.") };
+                    }
+                }
                 return { ok: false, blocker: blocker("binding_missing", "This conversation has no verified Binding.") };
             }
             if (existing.lastResetCommandId === commandMessageId) {
@@ -777,6 +791,9 @@ export class ConversationService {
                 };
             });
             bindings = loaded.current;
+            if (bindings.some(entry => entry.agentKey !== bindings[0]?.agentKey)) {
+                return blocked("agent_unavailable", "Select one Agent for this bot before continuing.");
+            }
             binding = loaded.match;
             if (binding && this.standard) {
                 const selected = await this.standard.load(botId);
@@ -1372,9 +1389,11 @@ export class ConversationService {
             }
             const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const commandReply = input.itemKind === "command";
+            let settings;
             try {
-                const selected = await this.standard?.load(botId);
-                if (selected && (!selected.enabled || (input.agentKey && input.agentKey !== selected.agentKey))) {
+                settings = await this.standard?.load(botId);
+                if ((settings && (!settings.enabled || (input.agentKey && input.agentKey !== settings.agentKey))) ||
+                    (input.agentKey && bindings.some(entry => entry.agentKey !== input.agentKey))) {
                     return { ok: false, blocker: blocker("agent_unavailable", "The selected Agent is unavailable.") };
                 }
             } catch {
@@ -1400,7 +1419,6 @@ export class ConversationService {
                 if (unboundCommandSnapshot) return { ok: true };
                 if (this.standard && !input.projectId && input.hostSessionId) {
                     try {
-                        const settings = await this.standard.load(botId);
                         if (settings?.sessions?.some(entry => entry.chatId === chatId && entry.ownerId === input.ownerUserId &&
                             entry.sessionId === input.hostSessionId) &&
                             settings.agentKey === input.agentKey && await this.standard.verify(settings, input.hostSessionId)) {

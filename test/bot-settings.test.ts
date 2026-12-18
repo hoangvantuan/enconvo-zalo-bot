@@ -101,6 +101,11 @@ test("native bot settings list the existing bot and add a distinct verified bot"
     ]);
     assert.equal((await status("first")).polling.running, false);
     assert.equal((await status("second")).polling.running, true);
+    fake.bots.get("fake-first")!.webhookUrl = "https://example.invalid/conflict";
+    assert.match(await apply("Enable bot", "first"), /Could not/);
+    assert.equal((await status("first")).enabled, false);
+    assert.equal((await status("first")).polling.running, false);
+    fake.bots.get("fake-first")!.webhookUrl = "";
     const checks = fake.callsFor("getWebhookInfo", "fake-first").length;
     const enabled = await Promise.all([apply("Enable bot", "first"), apply("Enable bot", "first")]);
     for (const result of enabled) assert.match(result, /Enabled first/);
