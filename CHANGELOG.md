@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-18
+
+### Added
+
+- Automated GitHub Actions release workflow (`.github/workflows/release.yml`) that verifies, builds, validates, packs `zalo_bot-<version>.zip`, publishes the prebuilt plugin to orphan branch `dist`, and creates a GitHub Release when `package.json` version is bumped on `main`.
+
+### Changed
+
+- Updated `README.md` to recommend installing from `hoangvantuan/enconvo-zalo-bot@dist` (no Node.js or build required) and updating via Enconvo **Updates** or `enconvo plugin update zalo_bot`.
+- Narrowed `CI` workflow to pull requests targeting `main` (plus manual dispatch) to avoid duplicate runs alongside `Build and release`.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

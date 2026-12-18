@@ -1,0 +1,108 @@
+# Builds the plugin on every push to main (direct commit or merged PR).
+# A new version in package.json gets a GitHub release v<version> with zalo_bot-<version>.zip
+# and the built plugin committed to branch `dist` (what `enconvo plugin install/update` reads);
+# a push that keeps the version only uploads the zip as a workflow artifact.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test -- --test-concurrency=2
+
+      - name: Build and validate in isolated HOME
+        # enconvo plugin build installs into $HOME/.config/enconvo/extension/zalo_bot
+        env:
+          ENCONVO_LOCAL_API_BASE: http://127.0.0.1:42040
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          npm run build
+          npm run validate
+
+      - name: Pack
+        id: pack
+        run: |
+          version=$(node -p "require('./package.json').version")
+          zip_name="zalo_bot-$version.zip"
+          (cd "$RUNNER_TEMP/home/.config/enconvo/extension" && zip -qr "$GITHUB_WORKSPACE/$zip_name" zalo_bot)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "zip=$zip_name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.zip }}
+          path: ${{ steps.pack.outputs.zip }}
+
+      - name: Release new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists: built only, nothing released. Bump version in package.json to release."
+            exit 0
+          fi
+          # Release notes: this version's section of CHANGELOG.md (supports Keep a Changelog `## [x.y.z]` and `## x.y.z`)
+          awk -v v="$VERSION" '
+            /^## / {
+              if (found) exit
+              if (index($0, "## [" v "]") == 1 || index($0, "## " v " ") == 1 || $0 == "## " v) { found = 1; next }
+            }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Zalo Bot for Enconvo $VERSION" > notes.md
+
+          # Branch `dist` holds the built plugin (the files of the zip), so machines install it with
+          # `enconvo plugin install hoangvantuan/enconvo-zalo-bot@dist` (no build, no npm) and update
+          # with `enconvo plugin update zalo_bot` (or Enconvo Updates), which compares the branch's newest commit.
+          # Pushed before the release is created and committed only when files changed, so a rerun finishes the job.
+          # Only main feeds it: a manual run on another branch must not change what machines update to.
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releasing from $GITHUB_REF: run this workflow on main, so branch dist gets the same build." >&2
+            exit 1
+          fi
+          built="$RUNNER_TEMP/home/.config/enconvo/extension/zalo_bot"
+          rel="$RUNNER_TEMP/release-branch"
+          if git ls-remote --exit-code origin refs/heads/dist >/dev/null; then
+            git fetch --depth 1 origin dist
+            git worktree add -B dist "$rel" FETCH_HEAD
+          else
+            status=$?
+            [ "$status" -eq 2 ] || exit "$status" # 2: no such branch yet; anything else: GitHub could not be read
+            git worktree add --detach "$rel"
+            git -C "$rel" checkout --orphan dist
+          fi
+          find "$rel" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -R "$built/." "$rel/"
+          git -C "$rel" add -A
+          if ! git -C "$rel" diff --cached --quiet; then
+            git -C "$rel" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "zalo_bot $VERSION" -m "Built from $GITHUB_SHA"
+          fi
+          git -C "$rel" push origin dist
+
+          gh release create "$tag" "$ZIP" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md

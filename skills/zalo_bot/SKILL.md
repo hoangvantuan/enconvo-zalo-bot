@@ -3,7 +3,7 @@ name: zalo_bot
 description: Connect Enconvo Projects to Zalo through an explicitly paired bot owner.
 metadata:
   author: hoangvantuan
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # Zalo Bot
