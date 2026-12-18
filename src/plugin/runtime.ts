@@ -53,7 +53,7 @@ export interface ZaloBotPluginRuntimeOptions {
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
     timeZone?: string;
-    groupsMode?: "disabled" | "simulated";
+    groupsMode?: "disabled" | "enabled";
     media?: import("../conversations/media.ts").ZaloBotMediaOptions;
 }
 

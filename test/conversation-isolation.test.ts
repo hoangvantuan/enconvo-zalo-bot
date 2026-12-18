@@ -146,8 +146,8 @@ test("two bots sharing one Agent bind the same chat id to isolated Projects and 
             agentKey: AGENT,
             chatType: "GROUP",
         });
-        assert.equal(groupBinding.status, 409);
-        assert.equal(groupBinding.body.error, "groups_disabled");
+        // A Group Binding alone never enables the Group (ADR 0006).
+        assert.equal(groupBinding.status, 200);
         const badProject = await harness.call({
             action: "binding/set",
             botId: BOT_A,
@@ -266,7 +266,7 @@ test("two bots sharing one Agent bind the same chat id to isolated Projects and 
         assert.equal(host.sessions.get(secondA.hostSessionId)!.history.length, 2);
 
         await waitFor(() => fake.callsFor("sendMessage").length === 4, "all private replies sent");
-        // Group traffic never reaches bindings, the host or agent calls.
+        // Passive traffic in a bound but not enabled Group never reaches the host or agent calls.
         const callsBeforeGroup = host.calls.length;
         const outcomesBeforeGroup = harness.outcomes.length;
         const sendCallsBeforeGroup = fake.callsFor("sendMessage").length;
@@ -336,7 +336,7 @@ test("one bot keeps separate bindings, host sessions and histories for two chats
     const group = expectBlocked(
         await service.handleMessage(normalizedMessage("group hi", OWNER_A, "chat-1", "GROUP"), contextA),
     );
-    assert.equal(group.blocker.code, "chat_not_allowed");
+    assert.equal(group.blocker.code, "chat_type_mismatch");
     const missing = expectBlocked(
         await service.handleMessage(normalizedMessage("no binding", OWNER_A, "chat-unbound"), contextA),
     );
@@ -529,7 +529,7 @@ test("legacy Bindings cannot select conflicting Agents or execute ambiguous sele
     assert.equal(host.agentCalls().length, 0);
 });
 
-test("simulated Group Binding accepts native Memory with cleared sources", async () => {
+test("Group Binding accepts native Memory", async () => {
     const host = hostWithTwoProjects();
     host.setAgentConfig(AGENT, { enable_memory: true, memory_write: true });
 
@@ -537,7 +537,7 @@ test("simulated Group Binding accepts native Memory with cleared sources", async
         host,
         store: createEnconvoKvBindingStore(new FakeEnconvoNative()),
         now: () => 1797335000000,
-        groupsMode: "simulated",
+        groupsMode: "enabled",
     });
     const groupBinding = await groupService.setBinding({
         botId: BOT_A,

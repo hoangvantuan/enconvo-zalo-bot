@@ -100,12 +100,6 @@
           "description": "Exact chat ID for the selected bot. Changing its Binding starts a fresh session."
         },
         {
-          "name": "group_sources",
-          "type": "textfield",
-          "title": "Knowledge bases cleared for the whole Group",
-          "description": "Comma-separated IDs. Blank clears no sources. Group access remains gated pending real verification."
-        },
-        {
           "name": "project_id",
           "type": "textfield",
           "title": "Project ID",

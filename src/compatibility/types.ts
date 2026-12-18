@@ -23,18 +23,6 @@ export interface NormalizedCompatibilityTarget {
 
 /** Minimal external boundary: Enconvo's Local API, called by route name. */
 export interface HostClient {
-    authorizeGroup?(request: {
-        botId: string;
-        chatId: string;
-        agentKey: string;
-        projectId: string | null;
-        sessionId: string;
-        clearedKnowledgeBases: string[];
-    } & (
-        | { phase: "retrieval"; allSourcesIncludingMemory: true; config: Record<string, unknown> }
-        | { phase: "result"; outcome: unknown }
-        | { phase: "delivery"; text: string; fileName: string | null; sha256: string | null }
-    )): Promise<boolean>;
     call<T = unknown>(route: string, params?: Record<string, unknown>): Promise<T>;
 }
 

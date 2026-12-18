@@ -3,7 +3,7 @@ import { PLUGIN_ID } from "./plugin/id.ts";
 
 export default async function main(request: Request): Promise<EnconvoResponse> {
     try {
-        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key, group_sources } = await request.json();
+        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key } = await request.json();
         if (!action || action === "list") {
             const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
             const choices = await response.json();
@@ -26,12 +26,11 @@ export default async function main(request: Request): Promise<EnconvoResponse> {
         if (action === "group_enable" || action === "group_disable" || action === "group_bind") {
             const chatId = conversation_id?.trim();
             if (!botId || !chatId) return EnconvoResponse.text("Select a bot and enter the Group ID.");
-            const groupClearedKnowledgeBases = (group_sources ?? "").split(",").map((id: string) => id.trim()).filter(Boolean);
             const enabled = action === "group_enable";
             const bind = action === "group_bind";
             if (bind && !project_id?.trim()) return EnconvoResponse.text("Enter the Project ID.");
             const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", {
-                botId, chatId, groupClearedKnowledgeBases,
+                botId, chatId,
                 ...(bind ? { action: "binding/set", chatType: "GROUP", projectId: project_id.trim() } : { action: "group/set", enabled }),
             });
             const result = await response.json();
