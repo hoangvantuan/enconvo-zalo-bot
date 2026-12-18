@@ -103,6 +103,53 @@ function sendTexts(fake: FakeMultiZalo, token: string): string[] {
         .map((call) => (typeof call.body?.text === "string" ? call.body.text : ""));
 }
 
+for (const [read, write, expectedReads, expectedWrites] of [
+    [false, false, 0, 0],
+    [false, true, 0, 0],
+    [true, false, 1, 0],
+    [true, true, 1, 1],
+    [undefined, undefined, 0, 0],
+] as const) {
+    test(`Project preserves native Memory (read=${read}, write=${write}) through setup and restart`, async () => {
+        const fake = new FakeMultiZalo();
+        fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
+        await fake.start();
+        const enconvo = new FakeEnconvoNative();
+        const host = hostWithTwoProjects();
+        host.setAgentConfig(AGENT, { enable_memory: read, memory_write: write, memory_scope: read === undefined ? undefined : "all" });
+        host.preferenceDefinitions = [];
+        const settings = structuredClone(host.agentConfigs.get(AGENT));
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-native-memory-"));
+        let harness: MultiHarness | null = null;
+        try {
+            harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+            await pairAndBind(harness, {
+                botId: BOT_A, token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, projectId: "proj-alpha", fake, enconvo,
+            });
+            assert.deepEqual(host.agentConfigs.get(AGENT), settings);
+            for (const turn of [1, 2]) {
+                if (turn === 2) {
+                    await harness.stop();
+                    harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+                    assert.equal((await harness.startup()).status, 200);
+                }
+                fake.enqueue(TOKEN_A, privateText("native memory", OWNER_A, CHAT_A, "Owner A", "native-" + turn));
+                await waitFor(() => fake.callsFor("sendMessage", TOKEN_A).length === turn, "Project reply");
+                assert.equal(host.memoryReads, expectedReads * turn);
+                assert.equal(host.memoryWrites.length, expectedWrites * turn);
+                assert.match(fake.callsFor("sendMessage", TOKEN_A)[turn - 1]!.body.text, /ALPHA-FACT/);
+                assert.deepEqual(host.agentConfigs.get(AGENT), settings);
+            }
+            assert.equal(host.createdSessionIds.length, 1);
+            assert.equal(host.calls.some(({ route }) => /memory|knowledge|config\/preferences/i.test(route)), false);
+        } finally {
+            await harness?.stop();
+            await fake.close();
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        }
+    });
+}
+
 test("replays one private update three times and after restart with one agent call and one reply", async () => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.PrivateA" });
@@ -424,7 +471,7 @@ test("withholds delivery when access is revoked between generation and sending",
             enconvo,
         });
         host.agentCallOverride = (params) => {
-            host.setAgentConfig(AGENT, { enable_memory: true });
+            host.setAgentConfig(AGENT, { tool_access: { mode: "manual" } });
             return {
                 sessionId: params.sessionId,
                 agent: AGENT,

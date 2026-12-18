@@ -202,16 +202,16 @@ test("lists redacted delivery state and reconciles an uncertain chunk only after
         assert.equal(listedText.includes("/tmp/fake"), false);
         assert.equal(listedText.includes("proj-alpha"), false);
 
-        host.setAgentConfig(AGENT, { enable_memory: true });
-        const blockedMemory = await reconcile(harness, BOT_A, {
+        host.setAgentConfig(AGENT, { tool_access: { mode: "manual" } });
+        const blockedPermissions = await reconcile(harness, BOT_A, {
             messageId: "m-rec-uncertain",
             chunkIndex: 1,
             outcome: "not_delivered",
         });
-        assert.equal(blockedMemory.status, 409);
-        assert.equal(blockedMemory.body.error, "memory_policy_not_disabled");
+        assert.equal(blockedPermissions.status, 409);
+        assert.equal(blockedPermissions.body.error, "permissions_changed");
         assert.equal(fake.callsFor("sendMessage", TOKEN_A).length, 2);
-        host.setAgentConfig(AGENT, { enable_memory: false });
+        host.setAgentConfig(AGENT, { tool_access: { mode: "auto" } });
 
         const session = host.sessions.values().next().value;
         assert.ok(session);
@@ -487,7 +487,7 @@ test("surfaces withheld chunks and requires an authorized per-chunk retry withou
             enconvo,
         });
         host.agentCallOverride = (params) => {
-            host.setAgentConfig(AGENT, { enable_memory: true });
+            host.setAgentConfig(AGENT, { tool_access: { mode: "manual" } });
             return {
                 sessionId: params.sessionId,
                 agent: AGENT,
@@ -520,10 +520,10 @@ test("surfaces withheld chunks and requires an authorized per-chunk retry withou
             outcome: "not_delivered",
         });
         assert.equal(blocked.status, 409);
-        assert.equal(blocked.body.error, "memory_policy_not_disabled");
+        assert.equal(blocked.body.error, "permissions_changed");
         assert.equal(fake.callsFor("sendMessage", TOKEN_A).length, 0);
 
-        host.setAgentConfig(AGENT, { enable_memory: false });
+        host.setAgentConfig(AGENT, { tool_access: { mode: "auto" } });
         const outOfOrder = await reconcile(harness, BOT_A, {
             messageId: "m-rec-withheld",
             chunkIndex: 1,

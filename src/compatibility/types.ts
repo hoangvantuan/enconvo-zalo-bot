@@ -1,20 +1,5 @@
 /** Public types for the host compatibility gate (issue #3 / ADR 0004). */
 
-export interface MemoryPolicy {
-    read: boolean;
-    write: boolean;
-}
-
-/**
- * Plugin-owned safe default: Memory read and write are separate controls and
- * both start off. A check may explicitly request the read-only mode, but write
- * stays disabled for v1 and read-only requires Project-scoped memory_scope=none.
- */
-export const DEFAULT_MEMORY_POLICY: Readonly<MemoryPolicy> = Object.freeze({
-    read: false,
-    write: false,
-});
-
 export interface CompatibilityTarget {
     /** Expected Workspace id. Omitted: resolve the current Workspace, never substitute another. */
     workspaceId?: string;
@@ -26,8 +11,6 @@ export interface CompatibilityTarget {
     isolatedTestProject: boolean;
     /** Optional model label, recorded for operator reproducibility. */
     model?: string;
-    /** Requested effective Memory policy. Defaults to both controls off. */
-    memory?: Partial<MemoryPolicy>;
 }
 
 export interface NormalizedCompatibilityTarget {
@@ -36,7 +19,6 @@ export interface NormalizedCompatibilityTarget {
     agentKey: string;
     isolatedTestProject: boolean;
     model?: string;
-    memory: MemoryPolicy;
 }
 
 /** Minimal external boundary: Enconvo's Local API, called by route name. */
@@ -72,16 +54,6 @@ export interface ResolvedCompatibilityTarget {
         forceUseKb: boolean;
         webOnMiss: boolean;
     };
-    memory: {
-        read: boolean;
-        write: boolean;
-        scope: string | null;
-        defaults: MemoryPolicy;
-        controls: {
-            readKey: "enable_memory";
-            writeKey: "memory_write";
-        };
-    };
 }
 
 export interface CompatibilityAssertions {
@@ -90,10 +62,6 @@ export interface CompatibilityAssertions {
     agentResolved: boolean;
     toolsResolved: boolean;
     sourcesResolved: boolean;
-    memoryControlsSeparate: boolean;
-    memoryPolicyMatches: boolean;
-    disabledAccessProven: boolean;
-    readOnlyNonLearningProven: boolean;
     sessionCreatedInProject: boolean;
     syntheticTurnCompleted: boolean;
     outputCorrelated: boolean;
@@ -191,8 +159,6 @@ export const REQUIRED_PASSED_ASSERTIONS: ReadonlyArray<keyof CompatibilityAssert
     "agentResolved",
     "toolsResolved",
     "sourcesResolved",
-    "memoryControlsSeparate",
-    "memoryPolicyMatches",
     "sessionCreatedInProject",
     "syntheticTurnCompleted",
     "outputCorrelated",

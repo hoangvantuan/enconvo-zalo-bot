@@ -17,8 +17,7 @@ function usage(): string {
         "  --project-id <id>                     Explicit isolated test Project id",
         "  --agent-key <ext|cmd>                 Agent command key",
         "  --isolated-test-project               Confirm the Project is an isolated test Project",
-        "  --memory-read[=<bool>]                Requested Memory read access; read=true requires memory_scope=none (default: false)",
-        "  --memory-write[=<bool>]               Requested Memory write access (must stay false)",
+        "  Synthetic turns use the selected Agent’s native Memory settings and may write to Memory.",
         "  --model <label>                       Model label recorded for reproducibility",
         "  --host-url <url>                      Local API base URL (default: http://127.0.0.1:54535)",
         "  --host-version <version>              Host version evidence; defaults to ENCONVO_HOST_VERSION",
@@ -88,14 +87,6 @@ async function main(): Promise<void> {
         if (flags.has("isolated-test-project")) {
             const value = flags.get("isolated-test-project");
             input.isolatedTestProject = value === true || value === "true";
-        }
-        if (flags.has("memory-read")) {
-            const value = flags.get("memory-read");
-            input.memoryRead = value === true || value === "true";
-        }
-        if (flags.has("memory-write")) {
-            const value = flags.get("memory-write");
-            input.memoryWrite = value === true || value === "true";
         }
     }
 

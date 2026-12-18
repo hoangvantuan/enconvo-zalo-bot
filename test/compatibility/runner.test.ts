@@ -34,7 +34,6 @@ test("parseCompatibilityInput maps flat API fields without enabling Memory or is
                 agentKey: "chat_with_ai|chat_command",
                 isolatedTestProject: true,
                 model: "zero-point",
-                memory: { read: true, write: false },
             },
         },
     );
@@ -43,7 +42,6 @@ test("parseCompatibilityInput maps flat API fields without enabling Memory or is
         agentKey: "chat_with_ai|chat_command",
     });
     assert.equal(missingIsolation.target?.isolatedTestProject, false);
-    assert.equal(missingIsolation.target?.memory, undefined);
 });
 
 test("executeCompatibilityRequest exposes awaiting_resume, then passed activation after resume", async (t) => {

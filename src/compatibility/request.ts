@@ -40,13 +40,9 @@ export function parseCompatibilityInput(raw: unknown): CompatibilityRequest {
         "agentKey" in input ||
         "workspaceId" in input ||
         "isolatedTestProject" in input ||
-        "model" in input ||
-        "memoryRead" in input ||
-        "memoryWrite" in input;
+        "model" in input;
     if (!hasFlatTarget) return { action };
 
-    const memoryRead = optionalBoolean(input.memoryRead);
-    const memoryWrite = optionalBoolean(input.memoryWrite);
     const target: Partial<CompatibilityTarget> = {
         workspaceId: optionalString(input.workspaceId),
         projectId: optionalString(input.projectId) ?? "",
@@ -54,8 +50,5 @@ export function parseCompatibilityInput(raw: unknown): CompatibilityRequest {
         isolatedTestProject: optionalBoolean(input.isolatedTestProject) === true,
         model: optionalString(input.model),
     };
-    if (memoryRead !== undefined || memoryWrite !== undefined) {
-        target.memory = { read: memoryRead, write: memoryWrite };
-    }
     return { action, target };
 }

@@ -6,8 +6,7 @@ import { runWorkerCompatibilityCheck } from "../compatibility/enconvo-runtime.ts
  * explicitly confirmed isolated test Project to create the first synthetic
  * turn, "resume" after a worker restart to continue the same session, "status"
  * to read saved evidence, or "auto" to resume or recheck after an upgrade.
- * Memory read and write both default to false; write stays off.
- * Read enabled requires Project-only memory_scope=none; shared or unclear scope blocks.
+ * Synthetic turns use native Enconvo Memory settings and may write to Memory.
  *
  * @param {Request} request - Request object, body is {@link CompatibilityParams}
  */
@@ -24,10 +23,7 @@ interface CompatibilityParams {
     agentKey?: string;
     /** Operator confirmation that the Project is an isolated test Project. @default false */
     isolatedTestProject?: boolean;
-    /** Requested Memory read access. @default false */
-    memoryRead?: boolean;
-    /** Requested Memory write access; must stay false. @default false */
-    memoryWrite?: boolean;
+
     /** Optional model label recorded for reproducibility. */
     model?: string;
 }

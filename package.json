@@ -35,7 +35,7 @@
     {
       "name": "compatibility_check",
       "title": "Check Host Compatibility",
-      "description": "Verify Enconvo Workspace, Project, Agent, tools, sources and Memory controls, then run correlated synthetic turns and report a redacted pass or blocked result.",
+      "description": "Verify Enconvo Workspace, Project, Agent, tools and sources, then run correlated synthetic turns using native Memory settings and report a redacted pass or blocked result.",
       "commandType": "command",
       "mode": "no-view"
     },

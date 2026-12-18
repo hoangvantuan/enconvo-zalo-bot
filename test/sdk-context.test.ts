@@ -7,7 +7,6 @@ import { test } from "node:test";
 
 import { build as esbuild } from "esbuild";
 
-import { DEFAULT_MEMORY_POLICY } from "../src/compatibility/index.ts";
 import { botLeaseFileName, botTokenKey } from "../src/pairing/bot-storage.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -516,7 +515,6 @@ test("missing Enconvo worker context blocks private routes without storing token
         assert.equal(result.startup.restored, false);
         assert.equal(result.preferenceFileExists, false);
         assert.equal(fs.existsSync(kvFile), false);
-        assert.deepEqual(DEFAULT_MEMORY_POLICY, { read: false, write: false });
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }

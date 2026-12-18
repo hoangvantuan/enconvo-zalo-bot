@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { HostClient } from "../compatibility/types.ts";
-import { evaluateMemoryPolicy } from "../memory-policy.ts";
 import type { AuthorizedMessageContext, NormalizedInboundMessage } from "../pairing/types.ts";
 import {
     parseNativeQuestion,
@@ -81,7 +80,8 @@ function sha256(value: string): string {
 }
 
 function samePermissions(left: BindingPermissions, right: BindingPermissions): boolean {
-    return JSON.stringify(left) === JSON.stringify(right);
+    const { memory: _legacy, ...stored } = right as BindingPermissions & { memory?: unknown };
+    return JSON.stringify(left) === JSON.stringify(stored);
 }
 
 function blocker(code: string, detail: string): ConversationBlocker {
@@ -287,7 +287,6 @@ function interpretAgentResponse(response: unknown, scope: OutcomeScope): Convers
 async function resolveIsolation(
     host: HostClient,
     expected: { workspaceId?: string; projectId: string; agentKey: string },
-    options?: { allowProjectReadOnly?: boolean },
 ): Promise<IsolationResult> {
     // Workspace: resolve current only and reject an explicit mismatch, never fall back.
     let workspaceResponse: unknown;
@@ -332,7 +331,6 @@ async function resolveIsolation(
         return { ok: false, blocker: blocker("project_archived", "The bound Project is archived.") };
     }
 
-    // Agent configuration and separate Memory controls.
     const agentMatch = /^([^|]+)\|([^|]+)$/.exec(expected.agentKey);
     if (!agentMatch) {
         return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
@@ -340,38 +338,16 @@ async function resolveIsolation(
     const extensionName = agentMatch[1]!;
     const commandName = agentMatch[2]!;
     let configResponse: unknown;
-    let preferencesResponse: unknown;
     try {
         configResponse = await host.call("enconvo/get_command_config", { commandKey: expected.agentKey });
-        preferencesResponse = await host.call("config/preferences", { commandKey: expected.agentKey });
     } catch {
         return { ok: false, blocker: blocker("agent_unresolved", "The host did not return the bound Agent settings.") };
     }
     if (!isRecord(configResponse)) {
         return { ok: false, blocker: blocker("agent_unresolved", "The host returned no settings for the bound Agent.") };
     }
-    if (
-        (typeof configResponse.extensionName === "string" &&
-            configResponse.extensionName.length > 0 &&
-            configResponse.extensionName !== extensionName) ||
-        (typeof configResponse.commandName === "string" &&
-            configResponse.commandName.length > 0 &&
-            configResponse.commandName !== commandName)
-    ) {
+    if (configResponse.extensionName !== extensionName || configResponse.commandName !== commandName) {
         return { ok: false, blocker: blocker("agent_unresolved", "The Agent settings name a different command.") };
-    }
-
-    const preferences =
-        isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
-            ? preferencesResponse.preferences.filter(isRecord)
-            : [];
-    const memoryResult = evaluateMemoryPolicy({
-        config: configResponse,
-        preferences,
-        allowProjectReadOnly: options?.allowProjectReadOnly === true,
-    });
-    if (!memoryResult.ok) {
-        return { ok: false, blocker: blocker(memoryResult.code, memoryResult.detail) };
     }
 
     const rawTools = unwrapValue(configResponse.tool_access);
@@ -379,11 +355,6 @@ async function resolveIsolation(
     const toolsMode = typeof toolPolicy.mode === "string" && toolPolicy.mode.trim() ? toolPolicy.mode.trim() : "auto";
     const kbScopeRaw = unwrapValue(configResponse.kb_scope);
     const permissions: BindingPermissions = {
-        memory: {
-            read: memoryResult.policy.read,
-            write: memoryResult.policy.write,
-            scope: memoryResult.policy.scope,
-        },
         toolsMode,
         toolsPolicyHash: sha256(JSON.stringify(stableValue(toolPolicy))),
         sources: {
@@ -487,10 +458,8 @@ export class ConversationService {
             const isolation = await resolveIsolation(
                 this.host,
                 { workspaceId, projectId, agentKey },
-                { allowProjectReadOnly: requestedChatType === "PRIVATE" },
             );
             if (!isolation.ok) {
-                // Workspace, Project, Agent, permissions or Memory evidence failed; no Binding is saved.
                 return { ok: false, blocker: isolation.blocker };
             }
             const resolved = isolation.value;
@@ -738,7 +707,6 @@ export class ConversationService {
                 projectId: binding.projectId,
                 agentKey: binding.agentKey,
             },
-            { allowProjectReadOnly: binding.chatType === "PRIVATE" },
         );
         if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
         if (
@@ -1288,7 +1256,6 @@ export class ConversationService {
                     projectId: binding.projectId,
                     agentKey: binding.agentKey,
                 },
-                { allowProjectReadOnly: binding.chatType === "PRIVATE" },
             );
             if (!isolation.ok) return { ok: false, blocker: isolation.blocker };
             if (binding.chatType === "GROUP") {

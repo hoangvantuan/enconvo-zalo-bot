@@ -88,12 +88,7 @@ Polling refuses to start if the bot already has a Zalo webhook configured (`409 
 
 ### 4. Bind the chat to a Project and Agent
 
-Before binding, ensure the target Agent's **Memory** setting satisfies the plugin's safety rule:
-
-- Either **both** Memory read and write are **off**, **or**
-- Native Project **read-only** Memory is enabled with `enable_memory=true`, `memory_scope=none`, and `memory_write=false`.
-
-Agents with shared memory scope or memory write enabled are intentionally blocked.
+Enconvo applies the Agent’s native **Memory** settings, including writes, to Project conversations and synthetic compatibility turns. The plugin does not inspect or change those settings. Separate sessions do not isolate Memory. Use non-sensitive data for compatibility checks.
 
 Then bind the paired 1:1 chat (`chatId` is your paired Zalo user ID; `agentKey` has the form `<extension>|<command>`, e.g. `agent|<id>`):
 

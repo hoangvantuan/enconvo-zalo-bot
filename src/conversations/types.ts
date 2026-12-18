@@ -13,15 +13,8 @@ export interface BindingSources {
     webOnMiss: boolean;
 }
 
-export interface BindingMemoryPermissions {
-    read: boolean;
-    write: false;
-    scope: string | null;
-}
-
 /** Policy snapshot verified from the native Enconvo agent configuration. */
 export interface BindingPermissions {
-    memory: BindingMemoryPermissions;
     toolsMode: string;
     toolsPolicyHash: string;
     sources: BindingSources;

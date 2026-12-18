@@ -8,7 +8,6 @@ import { test } from "node:test";
 import confirmOwnerRoute from "../src/api/confirm_owner.ts";
 import onApiServerStartedRoute from "../src/api/on_api_server_started.ts";
 import operatorRoute from "../src/api/operator.ts";
-import { DEFAULT_MEMORY_POLICY } from "../src/compatibility/index.ts";
 import {
     createZaloBotPluginRuntime,
     setZaloBotPluginRuntime,
@@ -352,7 +351,6 @@ test("plugin manifest connects the protected bot_token preference, private route
         assert.match(source, /@private/, `${routeFile} must be a private Local API route`);
         assert.equal(source.includes("startOperatorServer"), false, `${routeFile} must not start a separate service`);
     }
-    assert.deepEqual(DEFAULT_MEMORY_POLICY, { read: false, write: false });
 });
 
 test("plugin Local API stores the token in protected settings and refuses invalid tokens without leaks", async () => {
