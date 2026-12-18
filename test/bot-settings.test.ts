@@ -70,7 +70,7 @@ test("native bot settings list the existing bot and add a distinct verified bot"
         assert.equal(bound.status, 200);
     }
     const beforeGroup = (await status("second")).polling.processedUpdates;
-    fake.enqueue("fake-second", groupText("not granted", "owner-second", "shared"));
+    fake.enqueue("fake-second", groupText("other member mention", "not-the-owner", "shared"));
     await waitFor(async () => (await status("second")).polling.processedUpdates > beforeGroup, "group checked");
     assert.equal(harness.agentCalls.length, 0);
     assert.match(await apply("Disable bot"), /Select a bot/);

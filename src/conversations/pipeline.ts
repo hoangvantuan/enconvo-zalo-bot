@@ -237,18 +237,8 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
                 return "ignored";
             }
-            const mentioned =
-                Array.isArray(message.mentions) &&
-                message.mentions.some((entry) => entry && entry.id === botId && entry.isBot === true);
-            const replied =
-                message.replyTo !== undefined &&
-                message.replyTo !== null &&
-                message.replyTo.fromId === botId &&
-                message.replyTo.isBot === true;
-            if (!mentioned && !replied) {
-                this.log("warn", "group_message_rejected", { botId, code: "not_addressed" });
-                return "ignored";
-            }
+            // Zalo delivers Group events only when someone mentions the bot or replies to it,
+            // and the payload has no mention field, so a delivered Group event is already addressed.
             if (!this.conversations.groupAllowed()) {
                 this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";

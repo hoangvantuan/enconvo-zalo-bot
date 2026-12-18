@@ -848,8 +848,6 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
     if (!isRecord(chat) || typeof chat.id !== "string" || chat.id.length === 0) return null;
     if (typeof message.message_id !== "string" || message.message_id.length === 0) return null;
     const media = extractNormalizedMedia(eventName, message);
-    const mentions = extractNormalizedMentions(message);
-    const replyTo = extractNormalizedReply(message);
     return {
         eventName,
         messageId: message.message_id,
@@ -872,8 +870,6 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
                     ? message.text
                     : null,
         ...(media ? { media } : {}),
-        ...(mentions ? { mentions } : {}),
-        ...(replyTo ? { replyTo } : {}),
     };
 }
 
@@ -897,28 +893,6 @@ function extractNormalizedMedia(
         ...(typeof message.file_name === "string" && message.file_name.trim().length > 0
             ? { fileName: message.file_name.trim() }
             : {}),
-    };
-}
-
-function extractNormalizedMentions(message: Record<string, any>): NormalizedInboundMessage["mentions"] | undefined {
-    if (!Array.isArray(message.mentions)) return undefined;
-    const mentions: Array<{ id: string; isBot: boolean }> = [];
-    for (const entry of message.mentions.slice(0, 20)) {
-        if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) continue;
-        mentions.push({ id: entry.id, isBot: entry.is_bot === true });
-    }
-    return mentions.length > 0 ? mentions : undefined;
-}
-
-function extractNormalizedReply(message: Record<string, any>): NormalizedInboundMessage["replyTo"] | undefined {
-    const raw = message.reply_to_message ?? message.reply_to;
-    if (!isRecord(raw)) return undefined;
-    const from = raw.from;
-    if (!isRecord(from) || typeof from.id !== "string" || from.id.length === 0) return undefined;
-    return {
-        ...(typeof raw.message_id === "string" && raw.message_id.length > 0 ? { messageId: raw.message_id } : {}),
-        fromId: from.id,
-        isBot: from.is_bot === true,
     };
 }
 
@@ -1064,8 +1038,6 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
         }
     }
     const media = extractNormalizedMedia(raw.event_name, message);
-    const mentions = extractNormalizedMentions(message);
-    const replyTo = extractNormalizedReply(message);
     return {
         eventName: raw.event_name,
         messageId: message.message_id,
@@ -1078,7 +1050,5 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
         chat: { id: chat.id, type: chat.chat_type },
         text: typeof message.text === "string" ? message.text : null,
         ...(media ? { media } : {}),
-        ...(mentions ? { mentions } : {}),
-        ...(replyTo ? { replyTo } : {}),
     };
 }

@@ -266,12 +266,12 @@ test("two bots sharing one Agent bind the same chat id to isolated Projects and 
         assert.equal(host.sessions.get(secondA.hostSessionId)!.history.length, 2);
 
         await waitFor(() => fake.callsFor("sendMessage").length === 4, "all private replies sent");
-        // Passive traffic in a bound but not enabled Group never reaches the host or agent calls.
+        // A Group mention from someone other than the owner never reaches the host or agent calls.
         const callsBeforeGroup = host.calls.length;
         const outcomesBeforeGroup = harness.outcomes.length;
         const sendCallsBeforeGroup = fake.callsFor("sendMessage").length;
         const processedA3 = (await harness.call({ action: "status", botId: BOT_A })).body.polling.processedUpdates;
-        fake.enqueue(TOKEN_A, groupText("group hello", OWNER_A, "group-1"));
+        fake.enqueue(TOKEN_A, groupText("group hello", "not-the-owner", "group-1"));
         await waitFor(async () => (await harness.call({ action: "status", botId: BOT_A })).body.polling.processedUpdates > processedA3, "group processed");
         assert.equal(host.calls.length, callsBeforeGroup);
         assert.equal(harness.outcomes.length, outcomesBeforeGroup);

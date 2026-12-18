@@ -176,8 +176,6 @@ export function groupMediaEvent(input: {
     fromId: string;
     chatId: string;
     messageId: string;
-    mentions?: Array<{ id: string; isBot: boolean }>;
-    replyTo?: { fromId: string; isBot: boolean; messageId?: string };
     media?: { kind: "image" | "file"; url: string; fileName?: string };
 }) {
     const message: Record<string, unknown> = {
@@ -188,15 +186,6 @@ export function groupMediaEvent(input: {
         chat: { id: input.chatId, chat_type: "GROUP" },
         text: input.text,
     };
-    if (input.mentions) {
-        message.mentions = input.mentions.map((entry) => ({ id: entry.id, is_bot: entry.isBot }));
-    }
-    if (input.replyTo) {
-        message.reply_to_message = {
-            ...(input.replyTo.messageId ? { message_id: input.replyTo.messageId } : {}),
-            from: { id: input.replyTo.fromId, is_bot: input.replyTo.isBot },
-        };
-    }
     if (input.media) {
         message.photo_url = input.media.url;
         if (input.media.fileName) message.file_name = input.media.fileName;

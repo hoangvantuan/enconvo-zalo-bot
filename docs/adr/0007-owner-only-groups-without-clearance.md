@@ -7,7 +7,7 @@ The Bot owner is the only person who uses the bot, and accepts that Group member
 ## Decision
 
 - Groups work in every build, in every Group the bot belongs to. There is no per-Group enable or disable setting. To stop the bot in a Group, the owner removes the bot from that Group.
-- Only the verified owner's mention of the bot or reply to a bot message starts a turn. Other members, passive traffic and quoted impersonation are rejected before downloads or Agent calls.
+- Only the verified owner's mention of the bot or reply to a bot message starts a turn. Zalo delivers only mentions and replies in Groups and the payload has no mention field, so the plugin treats each delivered Group event as addressed and checks only the sender. Other members are rejected before downloads or Agent calls.
 - The plugin does not check which knowledge bases, web search or Memory the Agent uses, and does not withhold Group results.
 - A Group Binding still chooses a Project for that Group. `groupClearedKnowledgeBases` is still accepted by the operator API for compatibility, but it has no effect.
 

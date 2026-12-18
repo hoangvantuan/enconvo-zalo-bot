@@ -136,7 +136,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
                 fromId: OWNER_A,
                 chatId: GROUP_1,
                 messageId: "m-g1-1",
-                mentions: [{ id: BOT_A, isBot: true }],
             }),
         );
         await waitFor(() => host.answeredTurns.length === 1, "group one owner mention called agent");
@@ -146,47 +145,16 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
         fake.enqueue(
             TOKEN_A,
             groupMediaEvent({
-                text: "passive traffic",
-                fromId: OWNER_A,
-                chatId: GROUP_1,
-                messageId: "m-passive-1",
-                media: { kind: "image", url: passiveMediaUrl, fileName: "passive.png" },
-            }),
-        );
-        fake.enqueue(
-            TOKEN_A,
-            groupMediaEvent({
                 text: "other member mention",
                 fromId: "other-member",
                 chatId: GROUP_1,
                 messageId: "m-other-1",
-                mentions: [{ id: BOT_A, isBot: true }],
                 media: { kind: "image", url: passiveMediaUrl, fileName: "other.png" },
             }),
         );
-        fake.enqueue(
-            TOKEN_A,
-            groupMediaEvent({
-                text: "@bot quoted impersonation",
-                fromId: OWNER_A,
-                chatId: GROUP_1,
-                messageId: "m-quoted-1",
-                media: { kind: "image", url: passiveMediaUrl, fileName: "quoted.png" },
-            }),
-        );
-        fake.enqueue(
-            TOKEN_A,
-            groupMediaEvent({
-                text: "wrong mention target",
-                fromId: OWNER_A,
-                chatId: GROUP_1,
-                messageId: "m-wrong-mention",
-                mentions: [{ id: "some-other-bot", isBot: true }],
-            }),
-        );
         await waitFor(
-            async () => (await statusFor(harness!)).polling.processedUpdates >= beforeRejected + 4,
-            "rejected group events processed",
+            async () => (await statusFor(harness!)).polling.processedUpdates >= beforeRejected + 1,
+            "other member mention processed",
         );
         assert.equal(host.answeredTurns.length, 1);
         assert.equal(host.agentCalls().length, 1);
@@ -201,7 +169,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
                 fromId: OWNER_A,
                 chatId: GROUP_2,
                 messageId: "m-g2-1",
-                replyTo: { fromId: BOT_A, isBot: true, messageId: "bot-msg-1" },
             }),
         );
         await waitFor(() => host.answeredTurns.length === 2, "group two reply called agent");
@@ -258,7 +225,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
                 fromId: OWNER_A,
                 chatId: GROUP_2,
                 messageId: "m-g2-2",
-                mentions: [{ id: BOT_A, isBot: true }],
             }),
         );
         await waitFor(() => host.answeredTurns.length === 4, "rebound group two called agent");
@@ -276,7 +242,6 @@ test("isolates two Groups and private chat on one shared Project, accepts only o
                 fromId: OWNER_A,
                 chatId: GROUP_1,
                 messageId: "m-g1-2",
-                replyTo: { fromId: BOT_A, isBot: true },
             }),
         );
         await waitFor(() => host.answeredTurns.length === 5, "group one kept original session");
@@ -318,7 +283,7 @@ test("two Standard Groups and a private chat resume separate sessions with nativ
     const send = async (chatId: string, messageId: string) => {
         const before = messagesTo(fake, chatId).length;
         fake.enqueue(TOKEN_A, chatId === PRIVATE_CHAT ? privateText(messageId, OWNER_A, chatId, "Owner", messageId) :
-            groupMediaEvent({ text: messageId, fromId: OWNER_A, chatId, messageId, mentions: [{ id: BOT_A, isBot: true }] }));
+            groupMediaEvent({ text: messageId, fromId: OWNER_A, chatId, messageId }));
         await waitFor(() => messagesTo(fake, chatId).length > before, messageId);
     };
     for (const id of [GROUP_1, GROUP_2, PRIVATE_CHAT]) await send(id, "first-" + id);
@@ -350,7 +315,7 @@ test("two Standard Groups and a private chat resume separate sessions with nativ
     assert.equal(messagesTo(fake, GROUP_1).at(-1)!.text, "Continued original report");
 });
 
-test("any Group answers the owner's mention without setup or whole-Group source clearance", async (t) => {
+test("any Group answers the owner's mention, in Zalo's real payload shape, without setup or whole-Group source clearance", async (t) => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.GroupA" });
     await fake.start();
@@ -368,8 +333,8 @@ test("any Group answers the owner's mention without setup or whole-Group source 
     assert.equal((await bindConversation(harness, { chatId: GROUP_2, projectId: "proj-alpha", chatType: "GROUP", cleared: [] })).status, 200);
     host.agentAnswerOverride = () => "Payroll summary for Jane";
     for (const chatId of [GROUP_1, GROUP_2]) {
-        fake.enqueue(TOKEN_A, groupMediaEvent({ text: "payroll?", fromId: OWNER_A, chatId, messageId: "ask-" + chatId,
-            mentions: [{ id: BOT_A, isBot: true }] }));
+        // Zalo delivers Group events only for mentions and replies, and the payload carries no mention field.
+        fake.enqueue(TOKEN_A, groupMediaEvent({ text: "@bot.GroupA payroll?", fromId: OWNER_A, chatId, messageId: "ask-" + chatId }));
         await waitFor(() => messagesTo(fake, chatId).length > 0, "reply in " + chatId);
         assert.equal(messagesTo(fake, chatId).at(-1)?.text, "Payroll summary for Jane");
     }

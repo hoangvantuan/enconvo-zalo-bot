@@ -56,7 +56,7 @@ The automated delivery slice uses `test/private-conversation-flow.test.ts` and `
 ## Groups, accounting and diagnostics
 
 - There is no per-Group enable or disable. `groupsMode: "disabled"` remains as a test-only switch that refuses all Group traffic.
-- In Groups only the verified owner is accepted, and only with a structured mention of this bot or a reply to a bot message; passive traffic, text-only impersonation, and other members are rejected before downloads or Agent calls. Two Groups and private chat sharing one Project use distinct host sessions; rebinding one Group changes only that Binding. No whole-Group source clearance is applied (ADR 0007).
+- In Groups only the verified owner is accepted, and only through a mention of this bot or a reply to a bot message. Zalo delivers only those Group events and marks neither in the payload, so the plugin checks the sender, not the mention. Other members are rejected before downloads or Agent calls. Two Groups and private chat sharing one Project use distinct host sessions; rebinding one Group changes only that Binding. No whole-Group source clearance is applied (ADR 0007).
 - `status.conversation.accounting` reports `accepted = delivered + pending + failed`, counting uncertain items once inside `pending`, with `balanced` proving the partition. Diagnostics expose only safe counts, timestamp and outcome code; message bodies, URLs, file names, paths, extracts and secrets stay out of status, delivery listings and logs.
 
 ## Evidence limits
