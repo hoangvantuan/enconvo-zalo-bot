@@ -113,11 +113,11 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             this.pipeline = new ConversationPipeline({
                 store,
                 conversations: this.conversations,
-                sendMessage: async (input) => this.zalo.sendMessage(input.token, input.chatId, input.text),
+                sendMessage: async (input) => this.enabledTransport(input.botId).sendMessage(input.token, input.chatId, input.text),
                 sendPhoto: async (input) =>
-                    this.zalo.sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                    this.enabledTransport(input.botId).sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
                 sendFile: async (input) =>
-                    this.zalo.sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                    this.enabledTransport(input.botId).sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
                 native: options.native,
                 dataDir: options.dataDir,
                 media: options.media,
@@ -135,6 +135,12 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         } else {
             this.pipeline = null;
         }
+    }
+
+    private enabledTransport(botId: string): ZaloBotApi {
+        const app = this.scopedApps.get(botId) ?? this.legacyApp;
+        if (!app?.isEnabled?.()) throw new Error("bot_disabled");
+        return this.zalo;
     }
 
     private async resolveAppForBotId(botId: string): Promise<ZaloBotApp | null> {
@@ -310,7 +316,19 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         }
     }
 
+    private changes = Promise.resolve();
+
     async handleOperatorRequest(request: Request): Promise<Response> {
+        const path = new URL(request.url).pathname;
+        if (request.method !== "POST" || !/^\/operator\/(bots\/|token$|disconnect$|polling\/|webhook\/)/.test(path)) {
+            return this.handleRequest(request);
+        }
+        const result = this.changes.then(() => this.handleRequest(request));
+        this.changes = result.then(() => undefined, () => undefined);
+        return result;
+    }
+
+    private async handleRequest(request: Request): Promise<Response> {
         const url = new URL(request.url);
         const pathname = url.pathname;
         const rawText =
@@ -339,6 +357,29 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             selector = body.botId.trim();
         }
 
+        if (request.method === "GET" && pathname === "/operator/bots/list") {
+            const ids = this.allBotIds(await this.discoverBots()).sort();
+            const bots = await Promise.all(ids.map(async id => {
+                const app = await this.resolveAppForBotId(id);
+                if (!app?.isEnabled) throw new Error("bot_not_found");
+                return { id, enabled: app.isEnabled() };
+            }));
+            return json(200, { bots });
+        }
+        if (pathname.startsWith("/operator/bots/") && pathname !== "/operator/bots/add" && !selectorProvided) {
+            return json(409, { error: "bot_selection_required" });
+        }
+        if (request.method === "POST" && pathname === "/operator/bots/edit") {
+            if (!this.allBotIds(await this.discoverBots()).includes(selector)) {
+                return json(404, { error: "bot_not_found" });
+            }
+            return this.handleToken(request, rawText, body, bodyParsed, true, selector);
+        }
+        if (request.method === "POST" && pathname === "/operator/bots/add") {
+            if (selectorProvided) return json(400, { error: "invalid_bot_selection" });
+            const tokenRequest = new Request("http://enconvo.local/operator/token", { method: "POST" });
+            return this.handleToken(tokenRequest, rawText, body, bodyParsed, false, "", true);
+        }
         if (request.method === "POST" && pathname === "/operator/token") {
             return this.handleToken(request, rawText, body, bodyParsed, selectorProvided, selector);
         }
@@ -417,6 +458,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         bodyParsed: boolean,
         selectorProvided: boolean,
         selector: string,
+        addOnly = false,
     ): Promise<Response> {
         if (!bodyParsed) {
             return this.forward(await this.getLegacyApp(), request, rawText);
@@ -444,6 +486,10 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
 
         const discovered = await this.discoverBots();
         const allIds = this.allBotIds(discovered);
+        if (!addOnly && !selectorProvided && allIds.length > 1) {
+            return json(409, { error: "bot_selection_required" });
+        }
+        if (addOnly && allIds.includes(verified.id)) return json(409, { error: "bot_already_exists" });
         const isLegacy = verified.id === discovered.legacyBotId;
         const isScoped = discovered.scopedBotIds.includes(verified.id);
         const useLegacy =

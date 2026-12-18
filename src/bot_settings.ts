@@ -1,0 +1,39 @@
+import { EnconvoResponse, NativeAPI, PreferenceManageUtils } from "@enconvo/api";
+import { PLUGIN_ID } from "./plugin/id.ts";
+
+export default async function main(request: Request): Promise<EnconvoResponse> {
+    try {
+        const { bot_action: action, selected_bot: botId, connection_token: token } = await request.json();
+        if (!action || action === "list") {
+            const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
+            const choices = await response.json();
+            if (!response.ok || !Array.isArray(choices)) throw new Error();
+            return EnconvoResponse.text(choices.length ? choices.map(item => item.title).join("\n") : "No bots configured. Choose Add bot.");
+        }
+        if (action === "enable" || action === "disable") {
+            if (!botId) return EnconvoResponse.text("Select a bot in settings first.");
+            const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", { action: "bots/" + action, botId });
+            const result = await response.json();
+            if (!response.ok || result.error || result.enabled !== (action === "enable")) throw new Error();
+            return EnconvoResponse.text((result.enabled ? "Enabled " : "Disabled ") + botId + ". Refresh bots in settings.");
+        }
+        if ((action === "add" || action === "edit") && token) {
+            await PreferenceManageUtils.removePreferenceKeys({
+                preferenceKey: PLUGIN_ID + "|bot_settings", keys: ["connection_token"],
+            });
+        }
+        if (action === "edit" && !botId) return EnconvoResponse.text("Select a bot in settings first.");
+        if ((action !== "add" && action !== "edit") || !token) return EnconvoResponse.text("Check the action and enter a token in settings.");
+        const response = await NativeAPI.localApi(PLUGIN_ID + "/operator", {
+            action: "bots/" + action, token, ...(action === "edit" ? { botId } : {}),
+        });
+        const result = await response.json();
+        if (result.error === "token_updated_polling_stopped") {
+            return EnconvoResponse.text("Token updated but polling stopped. Check for a webhook or another listener, then enable this bot again.");
+        }
+        if (!response.ok || result.error || !result.bot?.id) throw new Error();
+        return EnconvoResponse.text((action === "edit" ? "Updated " : "Added ") + result.bot.id + ". Refresh bots in settings.");
+    } catch {
+        return EnconvoResponse.text("Could not apply bot settings. Check the selection and token, then refresh.");
+    }
+}

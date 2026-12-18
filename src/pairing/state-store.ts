@@ -8,6 +8,7 @@ export function emptyState(): PersistedState {
         pairing: null,
         pendingOwner: null,
         usedCodeHashes: [],
+        enabled: true,
         pollingDesired: false,
         webhook: null,
     };
@@ -27,6 +28,7 @@ export function normalizeState(raw: unknown): PersistedState {
     const webhook = normalizeWebhook(value.webhook);
     return {
         ...base,
+        enabled: value.enabled === undefined || value.enabled === true,
         bot: value.bot ?? null,
         owner: value.owner ?? null,
         pairing: value.pairing ?? null,

@@ -2,6 +2,16 @@
 
 The plugin runs several verified Zalo bots in one Enconvo plugin process without sharing tokens, pairing codes, owner confirmations, listener leases, persisted state, or conversation Bindings.
 
+## Settings
+
+Open **Apply Zalo Bot Settings** in plugin settings, choose an action and run the command. Refresh the Bot dropdown after each change. It shows verified IDs and their enabled states, including the legacy bot. **List bots** prints the same list.
+
+- **Add bot** ignores the selection and requires a token for a new identity. Pair its owner and choose polling or webhook separately. Adding a bot grants no Group access.
+- **Edit connection** requires a selection and a replacement token for that same ID. The command clears the password draft before verification. The existing credential is kept if verification fails.
+- **Disable bot** stops polling and rejects inbound webhooks without deleting the remote webhook, owner or Bindings. **Enable bot** restores the previously requested intake mode. Enabled does not imply a listener was configured.
+
+The private operator exposes `bots/list`, `bots/add`, `bots/edit`, `bots/enable` and `bots/disable`. Edit and toggles require a bot ID. With multiple bots, the legacy token action also requires an explicit ID.
+
 ## Per-bot runtime and storage
 
 - A bot is identified only by the `id` returned from Zalo `getMe`. The operator route accepts an optional `botId`; when it is supplied, `token` refuses a mismatch with `409 bot_id_mismatch` before writing anything.

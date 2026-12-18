@@ -5,6 +5,11 @@ interface OperatorParams {
     /** Operator action to run through the private pairing/polling/binding boundary. */
     action:
         | "status"
+        | "bots/list"
+        | "bots/add"
+        | "bots/edit"
+        | "bots/enable"
+        | "bots/disable"
         | "token"
         | "polling/start"
         | "polling/restore"
@@ -92,6 +97,11 @@ type ActionRoute = {
 };
 
 const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
+    "bots/enable": { method: "POST", path: "/operator/bots/enable" },
+    "bots/disable": { method: "POST", path: "/operator/bots/disable" },
+    "bots/list": { method: "GET", path: "/operator/bots/list" },
+    "bots/edit": { method: "POST", path: "/operator/bots/edit", bodyKeys: ["token"] },
+    "bots/add": { method: "POST", path: "/operator/bots/add", bodyKeys: ["token"] },
     status: { method: "GET", path: "/operator/status" },
     token: { method: "POST", path: "/operator/token", bodyKeys: ["token"] },
     "polling/start": { method: "POST", path: "/operator/polling/start" },

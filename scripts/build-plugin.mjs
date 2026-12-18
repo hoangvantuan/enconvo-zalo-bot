@@ -78,6 +78,9 @@ function stageTaggedSource(repoRoot, target) {
         if (Array.isArray(pkg.commands)) {
             pkg.commands = pkg.commands.map((cmd) => ({
                 ...cmd,
+                preferences: cmd.preferences?.map((pref) => pref.dataProxy === "zalo_bot/bot_choices"
+                    ? { ...pref, dataProxy: target.pluginId + "/bot_choices" }
+                    : pref),
                 title: `${cmd.title} (${target.label})`,
                 description:
                     typeof cmd.description === "string"

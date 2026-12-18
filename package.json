@@ -53,6 +53,41 @@
           "description": "Official Zalo Bot Platform token. Stored encrypted as an Enconvo password preference; never logged or shown in status."
         }
       ]
+    },
+    {
+      "name": "bot_settings",
+      "title": "Apply Zalo Bot Settings",
+      "description": "Choose an action in settings, then run this command. Refresh the bot list after applying changes.",
+      "commandType": "command",
+      "mode": "no-view",
+      "preferences": [
+        {
+          "name": "selected_bot",
+          "type": "dropdown",
+          "title": "Bot · refresh to see current state",
+          "dataProxy": "zalo_bot/bot_choices",
+          "dataProxyConfig": { "needRefresh": true }
+        },
+        {
+          "name": "bot_action",
+          "type": "dropdown",
+          "title": "Action",
+          "default": "list",
+          "data": [
+            { "title": "List bots", "value": "list" },
+            { "title": "Add bot", "value": "add" },
+            { "title": "Edit connection", "value": "edit" },
+            { "title": "Enable bot", "value": "enable" },
+            { "title": "Disable bot", "value": "disable" }
+          ]
+        },
+        {
+          "name": "connection_token",
+          "type": "password",
+          "title": "New token (add or edit only)",
+          "description": "Enter a new token here, never in chat. Add verifies a new bot and ignores the selection."
+        }
+      ]
     }
   ],
   "lifecycle": {
