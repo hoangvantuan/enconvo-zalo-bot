@@ -13,22 +13,14 @@ export interface BindingSources {
     webOnMiss: boolean;
 }
 
-export interface BindingMemoryPermissions {
-    read: boolean;
-    write: false;
-    scope: string | null;
-}
-
 /** Policy snapshot verified from the native Enconvo agent configuration. */
 export interface BindingPermissions {
-    memory: BindingMemoryPermissions;
     toolsMode: string;
     toolsPolicyHash: string;
     sources: BindingSources;
 }
 
 export interface GroupAccessPolicy {
-    enabled: true;
     clearedKnowledgeBases: string[];
 }
 
@@ -158,6 +150,7 @@ export type ConversationOutcome =
       };
 
 export interface DeliveryRecheckInput {
+    chatType?: string;
     botId: string;
     chatId: string;
     projectId: string;
@@ -174,6 +167,7 @@ export type DeliveryRecheckResult =
     | { ok: false; blocker: ConversationBlocker };
 
 export interface QuestionContinuationScope {
+    chatType?: string;
     botId: string;
     chatId: string;
     ownerUserId: string;

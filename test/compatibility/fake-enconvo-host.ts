@@ -86,6 +86,7 @@ const DEFAULT_PREFERENCE_DEFINITIONS: Array<Record<string, any>> = [
 ];
 
 export class FakeEnconvoHost {
+    authorizeGroup?: import("../../src/compatibility/types.ts").HostClient["authorizeGroup"];
     calls: RecordedHostCall[] = [];
     createdSessionIds: string[] = [];
     sessions = new Map<string, FakeSession>();

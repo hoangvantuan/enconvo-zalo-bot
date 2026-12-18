@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
-    DEFAULT_MEMORY_POLICY,
     FileCompatibilityStateStore,
     formatCompatibilityReport,
     isActivationAllowed,
@@ -70,12 +69,7 @@ function isSessionCreateCall(call: { route: string }): boolean {
     return call.route === "search/create_chat_session" || call.route === "api/search/create_chat_session";
 }
 
-test("separate Memory read/write defaults are both off", () => {
-    assert.deepEqual(DEFAULT_MEMORY_POLICY, { read: false, write: false });
-    assert.notEqual(DEFAULT_MEMORY_POLICY, undefined);
-});
-
-test("resolves Workspace, Project, agent, tools, sources and Memory policy, then runs a correlated synthetic turn", async (t) => {
+test("resolves Workspace, Project, agent, tools and sources, then runs a correlated synthetic turn", async (t) => {
     const host = new FakeEnconvoHost();
     const stateFile = tempStateFile(t);
 
@@ -103,23 +97,12 @@ test("resolves Workspace, Project, agent, tools, sources and Memory policy, then
             forceUseKb: true,
             webOnMiss: false,
         },
-        memory: {
-            read: false,
-            write: false,
-            scope: "all",
-            defaults: { read: false, write: false },
-            controls: { readKey: "enable_memory", writeKey: "memory_write" },
-        },
     });
     assert.equal(report.assertions.workspaceResolved, true);
     assert.equal(report.assertions.projectResolved, true);
     assert.equal(report.assertions.agentResolved, true);
     assert.equal(report.assertions.toolsResolved, true);
     assert.equal(report.assertions.sourcesResolved, true);
-    assert.equal(report.assertions.memoryControlsSeparate, true);
-    assert.equal(report.assertions.memoryPolicyMatches, true);
-    assert.equal(report.assertions.disabledAccessProven, true);
-    assert.equal(report.assertions.readOnlyNonLearningProven, false);
     assert.equal(report.assertions.sessionCreatedInProject, true);
     assert.equal(report.assertions.syntheticTurnCompleted, true);
     assert.equal(report.assertions.outputCorrelated, true);
@@ -190,7 +173,6 @@ test("resumes the same Project session after a worker restart and a UI Project s
     assert.equal(second.assertions.uiProjectSwitchIgnored, true);
     assert.equal(second.assertions.sessionContinued, true);
     assert.equal(second.assertions.outputCorrelated, true);
-    assert.equal(second.assertions.memoryPolicyMatches, true);
     assert.equal(second.evidence.turnCount, 2);
     assert.match(second.evidence.turn2PromptHash ?? "", /^[0-9a-f]{64}$/);
     assert.match(second.evidence.turn2AnswerHash ?? "", /^[0-9a-f]{64}$/);
@@ -541,205 +523,31 @@ test("auto rechecks from a new synthetic session after a host upgrade instead of
     );
 });
 
-test("enforces independent Memory controls: default disabled access blocks mismatch and unsupported hosts", async (t) => {
-    await t.test("disabled access by default", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        const report = await start(host, tempStateFile(subtest));
-        assert.equal(report.resolved?.memory.read, false);
-        assert.equal(report.resolved?.memory.write, false);
-        assert.deepEqual(report.resolved?.memory.defaults, { read: false, write: false });
-        assert.equal(report.assertions.disabledAccessProven, true);
-        assert.equal(report.assertions.readOnlyNonLearningProven, false);
-        assert.equal(host.memoryReads, 0);
-        assert.equal(host.memoryWrites.length, 0);
-    });
-
-    await t.test("read-only non-learning", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.setAgentConfig("chat_with_ai|chat_command", {
-            enable_memory: true,
-            memory_write: false,
-            memory_scope: "none",
-        });
-        const stateFile = tempStateFile(subtest);
-        const first = await start(host, stateFile, {
-            ...TARGET,
-            memory: { read: true, write: false },
-        });
-        assert.equal(first.result, "awaiting_resume");
-        assert.equal(first.resolved?.memory.read, true);
-        assert.equal(first.resolved?.memory.write, false);
-        assert.equal(first.resolved?.memory.scope, "none");
-        assert.equal(first.assertions.disabledAccessProven, false);
-        assert.equal(first.assertions.readOnlyNonLearningProven, true);
-        const passed = await resume(host, stateFile);
-        assert.equal(passed.result, "passed");
-        assert.equal(passed.assertions.readOnlyNonLearningProven, true);
-        assert.equal(host.memoryReads, 2);
-        assert.equal(host.memoryWrites.length, 0);
-    });
-
-    await t.test("blocks shared, missing or unclear Memory scope for read-only Project policy", async (subtest) => {
-        for (const scenario of [
-            { name: "shared scope", patch: { memory_scope: "all" }, code: "memory_policy_not_disabled" },
-            { name: "missing scope value", patch: { memory_scope: undefined }, code: "memory_controls_mismatch" },
-            { name: "empty scope value", patch: { memory_scope: "" }, code: "memory_controls_mismatch" },
-            { name: "unknown scope value", patch: { memory_scope: "team" }, code: "memory_policy_not_disabled" },
-            { name: "missing scope control", patch: { memory_scope: "none" }, code: "memory_controls_unsupported", removeScopeControl: true },
-        ]) {
-            await subtest.test(scenario.name, async (st) => {
-                const host = new FakeEnconvoHost();
-                host.setAgentConfig("chat_with_ai|chat_command", {
-                    enable_memory: true,
-                    memory_write: false,
-                    ...scenario.patch,
-                });
-                if (scenario.removeScopeControl) {
-                    host.preferenceDefinitions = host.preferenceDefinitions.filter((pref) => pref.name !== "memory_scope");
-                }
-                const report = await start(host, tempStateFile(st), {
-                    ...TARGET,
-                    memory: { read: true, write: false },
-                });
-                assert.equal(report.result, "blocked");
-                assert.equal(report.reason, scenario.code);
-                assert.equal(report.assertions.memoryPolicyMatches, false);
-                assert.equal(report.assertions.disabledAccessProven, false);
-                assert.equal(report.assertions.readOnlyNonLearningProven, false);
-                assert.equal(host.sessionCalls().length, 0);
-                assert.equal(host.agentCalls().length, 0);
-            });
-        }
-    });
-
-    await t.test("blocks resume when Project read-only Memory scope changes", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.setAgentConfig("chat_with_ai|chat_command", {
-            enable_memory: true,
-            memory_write: false,
-            memory_scope: "none",
-        });
-        const stateFile = tempStateFile(subtest);
-        const first = await start(host, stateFile, {
-            ...TARGET,
-            memory: { read: true, write: false },
-        });
-        assert.equal(first.result, "awaiting_resume");
-        host.setAgentConfig("chat_with_ai|chat_command", { memory_scope: "all" });
-        const callsBefore = host.calls.length;
-        const second = await resume(host, stateFile);
-        assert.equal(second.result, "blocked");
-        assert.equal(second.reason, "memory_policy_not_disabled");
-        assert.equal(second.assertions.disabledAccessProven, false);
-        assert.equal(second.assertions.readOnlyNonLearningProven, false);
-        assert.equal(host.calls.slice(callsBefore).some((call) => call.route === "agent/call"), false);
-    });
-
-    await t.test("memory_scope=none with read on and write off is only the isolated read-only Project check", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.setAgentConfig("chat_with_ai|chat_command", {
-            enable_memory: true,
-            memory_write: false,
-            memory_scope: "none",
-        });
-        const stateFile = tempStateFile(subtest);
-        const first = await start(host, stateFile, {
-            ...TARGET,
-            memory: { read: true, write: false },
-        });
-        assert.equal(first.result, "awaiting_resume");
-        assert.equal(first.resolved?.memory.read, true);
-        assert.equal(first.resolved?.memory.write, false);
-        assert.equal(first.resolved?.memory.scope, "none");
-        assert.equal(first.resolved?.project.isolatedTestProject, true);
-        assert.equal(first.assertions.disabledAccessProven, false);
-        assert.equal(first.assertions.readOnlyNonLearningProven, true);
-        assert.equal(first.assertions.sessionCreatedInProject, true);
-        assert.equal(host.memoryReads, 1);
-        assert.equal(host.memoryWrites.length, 0);
-        const passed = await resume(host, stateFile);
-        assert.equal(passed.result, "passed");
-        assert.equal(passed.assertions.disabledAccessProven, false);
-        assert.equal(passed.assertions.readOnlyNonLearningProven, true);
-        assert.equal(host.memoryReads, 2);
-        assert.equal(host.memoryWrites.length, 0);
-
-        const unconfirmedHost = new FakeEnconvoHost();
-        unconfirmedHost.setAgentConfig("chat_with_ai|chat_command", {
-            enable_memory: true,
-            memory_write: false,
-            memory_scope: "none",
-        });
-        const unconfirmed = await start(unconfirmedHost, tempStateFile(subtest), {
-            ...TARGET,
-            isolatedTestProject: false,
-            memory: { read: true, write: false },
-        });
-        assert.equal(unconfirmed.result, "blocked");
-        assert.equal(unconfirmed.reason, "isolated_project_not_confirmed");
-        assert.equal(unconfirmedHost.sessionCalls().length, 0);
-        assert.equal(unconfirmedHost.agentCalls().length, 0);
-
-        const disabledHost = new FakeEnconvoHost();
-        disabledHost.setAgentConfig("chat_with_ai|chat_command", {
-            enable_memory: true,
-            memory_write: false,
-            memory_scope: "none",
-        });
-        const notDisabled = await start(disabledHost, tempStateFile(subtest));
-        assert.equal(notDisabled.result, "blocked");
-        assert.equal(notDisabled.reason, "memory_controls_mismatch");
-        assert.equal(notDisabled.assertions.disabledAccessProven, false);
-        assert.equal(disabledHost.sessionCalls().length, 0);
-        assert.equal(disabledHost.agentCalls().length, 0);
-    });
-
-    await t.test("host config differs from requested policy", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.setAgentConfig("chat_with_ai|chat_command", { enable_memory: true, memory_write: false });
-        const report = await start(host, tempStateFile(subtest));
-        assert.equal(report.result, "blocked");
-        assert.equal(report.reason, "memory_controls_mismatch");
-        assert.equal(report.assertions.memoryPolicyMatches, false);
-        assert.equal(host.sessionCalls().length, 0);
-        assert.equal(host.agentCalls().length, 0);
-    });
-
-    await t.test("host silently ignores write-off", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.setAgentConfig("chat_with_ai|chat_command", { enable_memory: true, memory_write: true });
-        const report = await start(host, tempStateFile(subtest), {
-            ...TARGET,
-            memory: { read: true, write: false },
-        });
-        assert.equal(report.result, "blocked");
-        assert.equal(report.reason, "memory_controls_mismatch");
-        assert.equal(host.agentCalls().length, 0);
-    });
-
-    await t.test("host lacks a separate write control", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        host.preferenceDefinitions = host.preferenceDefinitions.filter((pref) => pref.name !== "memory_write");
-        const report = await start(host, tempStateFile(subtest));
-        assert.equal(report.result, "blocked");
-        assert.equal(report.reason, "memory_controls_unsupported");
-        assert.equal(report.assertions.memoryControlsSeparate, false);
-        assert.equal(host.agentCalls().length, 0);
-    });
-
-    await t.test("requested write-enabled policy is not allowed", async (subtest) => {
-        const host = new FakeEnconvoHost();
-        const report = await start(host, tempStateFile(subtest), {
-            ...TARGET,
-            memory: { read: true, write: true },
-        });
-        assert.equal(report.result, "blocked");
-        assert.equal(report.reason, "memory_write_not_allowed");
-        assert.equal(host.sessionCalls().length, 0);
-        assert.equal(host.agentCalls().length, 0);
-    });
+test("compatibility rejects unverifiable Agent settings before creating a session", async (t) => {
+    const host = new FakeEnconvoHost();
+    host.setAgentConfig(TARGET.agentKey, { commandName: undefined });
+    assert.equal((await start(host, tempStateFile(t))).reason, "agent_unresolved");
+    assert.equal(host.sessionCalls().length, 0);
 });
 
+test("compatibility leaves native Memory to Enconvo across restart without requiring controls", async (t) => {
+    const host = new FakeEnconvoHost({ preferenceDefinitions: [] });
+    const stateFile = tempStateFile(t);
+    host.setAgentConfig(TARGET.agentKey, { enable_memory: true, memory_write: true });
+    const settings = structuredClone(host.agentConfigs.get(TARGET.agentKey));
+    const first = await start(host, stateFile);
+    assert.equal(first.result, "awaiting_resume");
+    assert.deepEqual(host.agentConfigs.get(TARGET.agentKey), settings);
+    assert.equal(host.memoryReads, 1);
+    assert.equal(host.memoryWrites.length, 1);
+
+    host.setAgentConfig(TARGET.agentKey, { enable_memory: undefined, memory_write: undefined, memory_scope: undefined });
+    const changed = structuredClone(host.agentConfigs.get(TARGET.agentKey));
+    assert.equal((await resume(host, stateFile)).result, "passed");
+    assert.deepEqual(host.agentConfigs.get(TARGET.agentKey), changed);
+    assert.equal(host.agentCalls().length, 2);
+    assert.equal(host.calls.some(({ route }) => /memory|knowledge|config\/preferences/i.test(route)), false);
+});
 test("redacted report stays reproducible and formatted text shows resolved facts", async (t) => {
     const host = new FakeEnconvoHost();
     const stateFile = tempStateFile(t);
@@ -754,9 +562,7 @@ test("redacted report stays reproducible and formatted text shows resolved facts
     assert.match(text, /Agent: chat_with_ai\|chat_command/);
     assert.match(text, /Tools: mode=auto/);
     assert.match(text, /Sources: kb_scope=only_chosen/);
-    assert.match(text, /Memory read: false \(default false\)/);
-    assert.match(text, /Memory write: false \(default false\)/);
-    assert.match(text, /Memory scope: all/);
+    assert.match(text, /Memory: managed by Enconvo/);
     assert.equal(text.includes("ZB-"), false);
     assert.equal(text.includes("Acknowledged"), false);
     const evidenceText = JSON.stringify(passed.evidence);

@@ -5,6 +5,11 @@ interface OperatorParams {
     /** Operator action to run through the private pairing/polling/binding boundary. */
     action:
         | "status"
+        | "bots/list"
+        | "bots/add"
+        | "bots/edit"
+        | "bots/enable"
+        | "bots/disable"
         | "token"
         | "polling/start"
         | "polling/restore"
@@ -15,6 +20,9 @@ interface OperatorParams {
         | "pairing/confirm"
         | "pairing/reject"
         | "disconnect"
+        | "agent/set"
+        | "group/set"
+        | "group/get"
         | "binding/set"
         | "binding/get"
         | "binding/list"
@@ -43,6 +51,7 @@ interface OperatorParams {
     projectId?: string;
     /** Agent command key in <extension>|<command> form for `binding/set`. */
     agentKey?: string;
+    enabled?: boolean;
     /** Expected Workspace id for `binding/set`; omitted resolves current only. */
     workspaceId?: string;
     /** Conversation type for `binding/set`; Groups stay disabled. */
@@ -70,6 +79,7 @@ type BodyKey =
     | "chatId"
     | "projectId"
     | "agentKey"
+    | "enabled"
     | "workspaceId"
     | "chatType"
     | "messageId"
@@ -89,6 +99,11 @@ type ActionRoute = {
 };
 
 const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
+    "bots/enable": { method: "POST", path: "/operator/bots/enable" },
+    "bots/disable": { method: "POST", path: "/operator/bots/disable" },
+    "bots/list": { method: "GET", path: "/operator/bots/list" },
+    "bots/edit": { method: "POST", path: "/operator/bots/edit", bodyKeys: ["token"] },
+    "bots/add": { method: "POST", path: "/operator/bots/add", bodyKeys: ["token"] },
     status: { method: "GET", path: "/operator/status" },
     token: { method: "POST", path: "/operator/token", bodyKeys: ["token"] },
     "polling/start": { method: "POST", path: "/operator/polling/start" },
@@ -100,6 +115,9 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "pairing/confirm": { method: "POST", path: "/operator/pairing/confirm", bodyKeys: ["candidateId", "userId"] },
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },
     disconnect: { method: "POST", path: "/operator/disconnect" },
+    "agent/set": { method: "POST", path: "/operator/agent/set", bodyKeys: ["agentKey", "enabled"] },
+    "group/set": { method: "POST", path: "/operator/group/set", bodyKeys: ["chatId", "enabled", "groupClearedKnowledgeBases"] },
+    "group/get": { method: "POST", path: "/operator/group/get", bodyKeys: ["chatId"] },
     "binding/set": {
         method: "POST",
         path: "/operator/binding/set",

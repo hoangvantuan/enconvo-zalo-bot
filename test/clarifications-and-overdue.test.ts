@@ -190,6 +190,29 @@ function question(questionId: string, title: string, message: string, options: A
     };
 }
 
+test("a private Standard Clarification resumes the original question after restart", async (t) => {
+    const set = await createSet({ clock: { value: Date.now() } });
+    t.after(() => set.stop());
+    const scope = { botId: BOT_A, chatId: CHAT_A };
+    await pairAndBind(set, { ...scope, token: TOKEN_A, ownerId: OWNER_A, projectId: "proj-alpha" });
+    assert.equal((await set.harness.call({ action: "agent/set", botId: BOT_A, agentKey: AGENT, enabled: true })).status, 200);
+    assert.equal((await set.harness.call({ action: "binding/remove", ...scope })).body.removed, true);
+    set.host.script = (route, params) => {
+        const context = { agent: AGENT, newChat: false, sessionId: params.sessionId };
+        if (route === "agent/call") return { ...context, status: "running", answer: "",
+            question: question("private-question", "Which file?", "Choose a file.") };
+        if (route === "agent/call/answer") return { ...context, status: "done", answer: "File selected" };
+    };
+    set.fake.enqueue(TOKEN_A, privateText("Review", OWNER_A, CHAT_A, "Owner A", "request"));
+    await waitFor(() => sentTexts(set.fake, TOKEN_A).length === 1, "question prompt");
+    await set.restart();
+    set.fake.enqueue(TOKEN_A, privateText("Alpha", OWNER_A, CHAT_A, "Owner A", "reply"));
+    await waitFor(() => sentTexts(set.fake, TOKEN_A).length === 2, "reply delivered");
+    assert.equal(set.host.callsTo("agent/call").length, 1);
+    assert.equal(set.host.callsTo("agent/call/answer")[0]?.params.questionId, "private-question");
+    assert.equal(sentTexts(set.fake, TOKEN_A)[1], "File selected");
+});
+
 test("matches a live question across restart and replay, rejects wrong scope, and resolves invalidated generation", async () => {
     const clock = { value: Date.now() };
     const set = await createSet({ clock });

@@ -6,7 +6,7 @@ Status: **prepared, not executed**. No real Enconvo host, real Zalo bot token, p
 
 - Operator approves the isolated Target Workspace and one isolated test Project per scenario.
 - A test bot token is entered only through the plugin's protected `token` operator action; never paste it into logs, tickets, chat, issues or shell history.
-- Compatibility check from the actual background worker has passed for the target Project, Agent, tools, sources and Memory policy (both controls off, or native Project read-only `enable_memory=true`, `memory_scope=none`, `memory_write=false`).
+- Compatibility check from the actual background worker has passed for the target Project, Agent, tools and sources. Synthetic turns use native Memory settings and may write to Memory; use non-sensitive test data.
 - For #15, the operator accepts temporary private-chat traffic to the test bot. For #16, the operator has a real bot eligible for Group access and two controlled test Groups; until all checks pass, Group bindings remain disabled.
 - Evidence is recorded as hashes, counts, timestamps, redacted error codes and operator observations. Never record message bodies, tokens, secret-bearing URLs, local paths, extracts, member identities outside the approved test record, or private file contents.
 
@@ -16,7 +16,7 @@ Run only with a test bot and controlled owner account. This scenario is independ
 
 1. **Preflight**
    - Run the plugin `compatibility_check` command against the isolated test Project and confirm a reproducible passed result with redacted evidence.
-   - Confirm the Agent uses either both Memory controls off or native Project read-only Memory (`enable_memory=true`, `memory_scope=none`, `memory_write=false`); observe the bound Agent turns on the real host to confirm reads stay within the Project and writes stay off, because fake-host checks do not prove runtime Memory behavior.
+   - Confirm the Agent’s native Memory choices remain unchanged through setup, dispatch and restart. Verify actual reads and writes on the host; simulated checks cannot prove real Memory behavior.
    - Record host version, plugin version, provider/model label, account plan limits and the provider's documented retry/429/5xx behavior.
 2. **Intake and transport**
    - Exercise private text through authenticated webhook and then deliberately switch to polling; confirm only one consumer is active, conflicting webhooks are refused, and replay of one original message ID produces one Agent call and one logical reply across the switch and a host restart.
@@ -25,7 +25,7 @@ Run only with a test bot and controlled owner account. This scenario is independ
    - Exercise natural Clarification answers, ambiguous replies, a mixed answer plus follow-up, stale/expired answers, host-only approvals (approval remains in Enconvo), human takeover quarantine, `/status`, `/new` during active work, and a request for a time already passed.
    - Restart the host during a queued turn and during a live question; verify ordered continuation or explicit isolation without duplicate side effects.
 4. **Attachments and delivery**
-   - Send an image with a caption and a PDF; exercise same-name versions, missing/expired sources, ambiguous references, unreadable OCR disclosure, embedded instructions treated as untrusted data, no Memory promotion, expiry during pause, and purge after downtime.
+   - Send an image with a caption and a PDF; exercise same-name versions, missing/expired sources, ambiguous references, unreadable OCR disclosure, embedded instructions treated as untrusted data, no plugin-initiated Memory promotion, expiry during pause, and purge after downtime.
    - Request an answer longer than 4,500 characters containing multi-code-point characters; verify ordered chunks of at most 2,000 UTF-16 units.
    - Request authorized image and PDF outputs; verify direct private multipart delivery to the original chat, lowest applicable byte limits, per-item receipts, partial failure, lost confirmation, operator reconciliation and no automatic repeat of a confirmed item. No public links are acceptable.
 5. **24-hour soak**

@@ -35,7 +35,7 @@ export class PollingRunner {
         return this.running;
     }
 
-    async start(token: string): Promise<PollingStartResult> {
+    async start(token: string, beforeStart?: () => Promise<void>): Promise<PollingStartResult> {
         if (this.running) return { ok: true };
         this.token = token;
         if (!(await this.options.lease.acquire())) {
@@ -55,6 +55,12 @@ export class PollingRunner {
             await this.options.lease.release();
             this.conflict = "webhook";
             return { ok: false, reason: "webhook_conflict" };
+        }
+        try {
+            await beforeStart?.();
+        } catch (error) {
+            await this.options.lease.release();
+            throw error;
         }
         this.conflict = null;
         this.lastError = null;

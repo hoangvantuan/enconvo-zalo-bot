@@ -1176,6 +1176,28 @@ export class SqliteConversationStore {
         return Number(row.count) > 0;
     }
 
+    invalidateContext(botId: string, chatId: string | null, now: number): void {
+        if (!this.exists()) return;
+        this.transaction(() => {
+            const chats = chatId === null
+                ? this.db.prepare("SELECT DISTINCT chat_id FROM inbox WHERE bot_id = ?").all(botId)
+                : [{ chat_id: chatId }];
+            for (const row of chats) this.retireChat(botId, String(row.chat_id), now);
+        });
+    }
+
+    private retireChat(botId: string, chatId: string, now: number): void {
+        this.db.prepare(
+            `UPDATE inbox SET status = 'held', outcome_code = 'binding_changed', updated_at = ?
+             WHERE bot_id = ? AND chat_id = ? AND status IN ('accepted', 'running', 'awaiting_question', 'awaiting_approval')`,
+        ).run(now, botId, chatId);
+        this.clearPendingQuestions(botId, chatId, now, "binding_changed");
+        this.cancelQueuedFollowups(botId, chatId, now);
+        this.clearChatPaused(botId, chatId, now);
+        this.db.prepare("DELETE FROM chat_media_context WHERE bot_id = ? AND chat_id = ?").run(botId, chatId);
+        this.db.prepare("UPDATE attachments SET binding_generation = -1 WHERE bot_id = ? AND chat_id = ?").run(botId, chatId);
+    }
+
     holdOlderWork(botId: string, chatId: string, beforeSeq: number, now: number): number {
         return this.transaction(() => {
             const rows = this.db

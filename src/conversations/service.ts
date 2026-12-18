@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { HostClient } from "../compatibility/types.ts";
-import { evaluateMemoryPolicy } from "../memory-policy.ts";
 import type { AuthorizedMessageContext, NormalizedInboundMessage } from "../pairing/types.ts";
 import {
     parseNativeQuestion,
@@ -25,7 +24,12 @@ import type {
 } from "./types.ts";
 import type { StagedContextFile } from "./media.ts";
 
+import { matchesSession, type StandardSessions } from "./standard.ts";
+
 export interface ConversationServiceOptions {
+    invalidateContext?: (botId: string, chatId: string | null, now: number) => void;
+    standard?: StandardSessions;
+    authorizes?: (botId: string, userId: string, chatId: string) => boolean;
     host: HostClient;
     store: BindingStore;
     now?: () => number;
@@ -81,7 +85,8 @@ function sha256(value: string): string {
 }
 
 function samePermissions(left: BindingPermissions, right: BindingPermissions): boolean {
-    return JSON.stringify(left) === JSON.stringify(right);
+    const { memory: _legacy, ...stored } = right as BindingPermissions & { memory?: unknown };
+    return JSON.stringify(left) === JSON.stringify(stored);
 }
 
 function blocker(code: string, detail: string): ConversationBlocker {
@@ -287,7 +292,6 @@ function interpretAgentResponse(response: unknown, scope: OutcomeScope): Convers
 async function resolveIsolation(
     host: HostClient,
     expected: { workspaceId?: string; projectId: string; agentKey: string },
-    options?: { allowProjectReadOnly?: boolean },
 ): Promise<IsolationResult> {
     // Workspace: resolve current only and reject an explicit mismatch, never fall back.
     let workspaceResponse: unknown;
@@ -332,7 +336,6 @@ async function resolveIsolation(
         return { ok: false, blocker: blocker("project_archived", "The bound Project is archived.") };
     }
 
-    // Agent configuration and separate Memory controls.
     const agentMatch = /^([^|]+)\|([^|]+)$/.exec(expected.agentKey);
     if (!agentMatch) {
         return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
@@ -340,38 +343,16 @@ async function resolveIsolation(
     const extensionName = agentMatch[1]!;
     const commandName = agentMatch[2]!;
     let configResponse: unknown;
-    let preferencesResponse: unknown;
     try {
         configResponse = await host.call("enconvo/get_command_config", { commandKey: expected.agentKey });
-        preferencesResponse = await host.call("config/preferences", { commandKey: expected.agentKey });
     } catch {
         return { ok: false, blocker: blocker("agent_unresolved", "The host did not return the bound Agent settings.") };
     }
     if (!isRecord(configResponse)) {
         return { ok: false, blocker: blocker("agent_unresolved", "The host returned no settings for the bound Agent.") };
     }
-    if (
-        (typeof configResponse.extensionName === "string" &&
-            configResponse.extensionName.length > 0 &&
-            configResponse.extensionName !== extensionName) ||
-        (typeof configResponse.commandName === "string" &&
-            configResponse.commandName.length > 0 &&
-            configResponse.commandName !== commandName)
-    ) {
+    if (configResponse.extensionName !== extensionName || configResponse.commandName !== commandName) {
         return { ok: false, blocker: blocker("agent_unresolved", "The Agent settings name a different command.") };
-    }
-
-    const preferences =
-        isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
-            ? preferencesResponse.preferences.filter(isRecord)
-            : [];
-    const memoryResult = evaluateMemoryPolicy({
-        config: configResponse,
-        preferences,
-        allowProjectReadOnly: options?.allowProjectReadOnly === true,
-    });
-    if (!memoryResult.ok) {
-        return { ok: false, blocker: blocker(memoryResult.code, memoryResult.detail) };
     }
 
     const rawTools = unwrapValue(configResponse.tool_access);
@@ -379,11 +360,6 @@ async function resolveIsolation(
     const toolsMode = typeof toolPolicy.mode === "string" && toolPolicy.mode.trim() ? toolPolicy.mode.trim() : "auto";
     const kbScopeRaw = unwrapValue(configResponse.kb_scope);
     const permissions: BindingPermissions = {
-        memory: {
-            read: memoryResult.policy.read,
-            write: memoryResult.policy.write,
-            scope: memoryResult.policy.scope,
-        },
         toolsMode,
         toolsPolicyHash: sha256(JSON.stringify(stableValue(toolPolicy))),
         sources: {
@@ -409,6 +385,9 @@ async function resolveIsolation(
 }
 
 export class ConversationService {
+    private readonly invalidateContext?: ConversationServiceOptions["invalidateContext"];
+    private readonly standard?: StandardSessions;
+    private readonly authorizes?: (botId: string, userId: string, chatId: string) => boolean;
     private readonly host: HostClient;
     private readonly store: BindingStore;
     private readonly now: () => number;
@@ -419,6 +398,9 @@ export class ConversationService {
 
     constructor(options: ConversationServiceOptions) {
         this.host = options.host;
+        this.standard = options.standard;
+        this.authorizes = options.authorizes;
+        this.invalidateContext = options.invalidateContext;
         this.store = options.store;
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
@@ -439,19 +421,109 @@ export class ConversationService {
         });
     }
 
+    async setAgent(botId: string, agentKey: string, enabled: boolean): Promise<boolean> {
+        const standard = this.standard;
+        if (!standard) return false;
+        return this.serialize(botId, async () => {
+            const selected = await standard.load(botId);
+            const bindings = await this.store.load(botId);
+            const changed = (selected && selected.agentKey !== agentKey) || bindings.some(row => row.agentKey !== agentKey);
+            if (!changed) return standard.select(botId, agentKey, enabled, selected);
+            const next: ConversationBinding[] = [];
+            const now = this.now();
+            for (const binding of bindings) {
+                const resolved = await resolveIsolation(this.host, {
+                    workspaceId: binding.workspaceId, projectId: binding.projectId, agentKey,
+                });
+                if (!resolved.ok || (binding.chatType === "GROUP" &&
+                    !groupSourcesCleared(resolved.value.permissions, binding.group?.clearedKnowledgeBases ?? []))) return false;
+                next.push({
+                    ...binding, agentKey, permissions: resolved.value.permissions,
+                    revision: binding.revision + 1, generation: binding.generation + 1,
+                    hostSessionId: null, lastResetCommandId: null, updatedAt: now,
+                });
+            }
+            if (next.length) await this.store.save(botId, next);
+            const saved = await standard.select(botId, agentKey, enabled, selected, () => {
+                this.invalidateContext?.(botId, null, now);
+            }).catch(() => false);
+            if (!saved && next.length) await this.store.save(botId, bindings);
+            return saved;
+        }).catch(() => false);
+    }
+
+    async groupPolicy(botId: string, chatId: string): Promise<string[] | null> {
+        if (!this.standard || this.groupsMode !== "simulated") return null;
+        return this.standard.groupPolicy(botId, chatId).catch(() => null);
+    }
+
+    async groupBlocker(
+        botId: string, chatId: string, agentKey: string, projectId: string, sessionId: string,
+        output?: { phase: "result"; outcome: ConversationOutcome } |
+            { phase: "delivery"; text: string; fileName: string | null; sha256: string | null },
+    ): Promise<ConversationBlocker | null> {
+        const cleared = await this.groupPolicy(botId, chatId);
+        if (!cleared) return blocker("group_disabled", "Group access is disabled.");
+        const uncertain = blocker("group_source_not_cleared", "Whole-Group clearance could not be established.");
+        const audience = { botId, chatId, agentKey, projectId: projectId || null, sessionId, clearedKnowledgeBases: cleared };
+        if (output) {
+            try {
+                return await this.host.authorizeGroup?.({ ...audience, ...output }) === true ? null : uncertain;
+            } catch {
+                return uncertain;
+            }
+        }
+        const config = await this.host.call("enconvo/get_command_config", { commandKey: agentKey }).catch(() => null);
+        if (!isRecord(config) || config.extensionName + "|" + config.commandName !== agentKey) return uncertain;
+        const scope = unwrapValue(config.kb_scope);
+        const web = unwrapValue(config.kb_web_on_miss);
+        if ((scope !== "none" && scope !== "only_chosen") || (web !== false && web !== "false")) return uncertain;
+        for (const field of [config.attached_knowledge_base, config.used_knowledge_bases]) {
+            const sources = unwrapValue(field);
+            if (!Array.isArray(sources) || sources.some(id => typeof id !== "string" || !cleared.includes(id))) return uncertain;
+        }
+        try {
+            const allowed = await this.host.authorizeGroup?.({
+                ...audience, phase: "retrieval", allSourcesIncludingMemory: true, config,
+            });
+            return allowed === true ? null : uncertain;
+        } catch {
+            return uncertain;
+        }
+    }
+
+    async setGroup(botId: string, chatId: string, enabled: boolean, sources: string[]): Promise<boolean> {
+        const standard = this.standard;
+        if (!standard || (enabled && this.groupsMode !== "simulated")) return false;
+        return this.serialize(botId, async () => {
+            const cleared = [...new Set(sources.map(source => source.trim()))].sort();
+            const previous = await standard.groupPolicy(botId, chatId);
+            if (JSON.stringify(previous) === JSON.stringify(enabled ? cleared : null)) return true;
+            if (previous) await standard.saveGroup(botId, chatId, false, []);
+            this.invalidateContext?.(botId, chatId, this.now());
+            await standard.invalidate(botId, chatId);
+            const bindings = await this.store.load(botId);
+            const binding = bindings.find(entry => entry.botId === botId && entry.chatId === chatId);
+            if (binding?.chatType === "GROUP" && binding.hostSessionId) {
+                await this.store.save(botId, bindings.map(entry => entry === binding ? {
+                    ...entry, hostSessionId: null, generation: entry.generation + 1, updatedAt: this.now(),
+                } : entry));
+            }
+            if (enabled) await standard.saveGroup(botId, chatId, true, cleared);
+            return true;
+        }).catch(() => false);
+    }
+
     async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
         const botId = typeof input.botId === "string" ? input.botId.trim() : "";
         const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
         const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
-        const agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
+        let agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
         const workspaceId =
             typeof input.workspaceId === "string" && input.workspaceId.trim() ? input.workspaceId.trim() : undefined;
         if (!botId) return { ok: false, blocker: blocker("bot_id_required", "A verified bot id is required.") };
         if (!chatId) return { ok: false, blocker: blocker("chat_id_required", "A chat id is required.") };
         if (!projectId) return { ok: false, blocker: blocker("project_id_required", "A Project id is required.") };
-        if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
-            return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
-        }
         const requestedChatType = input.chatType === undefined ? "PRIVATE" : input.chatType;
         if (requestedChatType === "GROUP" && this.groupsMode !== "simulated") {
             return {
@@ -483,14 +555,22 @@ export class ConversationService {
             groupCleared = [...new Set(normalized)];
         }
 
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
+            if (this.standard) {
+                const selected = await this.standard.load(botId).catch(() => undefined);
+                if (selected === undefined || (selected && agentKey && selected.agentKey !== agentKey)) {
+                    return { ok: false, blocker: blocker("agent_unavailable", "Check the bot's selected Agent.") };
+                }
+                agentKey ||= selected?.agentKey ?? "";
+            }
+            if (!/^([^|]+)\|([^|]+)$/.test(agentKey)) {
+                return { ok: false, blocker: blocker("agent_key_invalid", "The Agent key must be <extension>|<command>.") };
+            }
             const isolation = await resolveIsolation(
                 this.host,
                 { workspaceId, projectId, agentKey },
-                { allowProjectReadOnly: requestedChatType === "PRIVATE" },
             );
             if (!isolation.ok) {
-                // Workspace, Project, Agent, permissions or Memory evidence failed; no Binding is saved.
                 return { ok: false, blocker: isolation.blocker };
             }
             const resolved = isolation.value;
@@ -511,6 +591,9 @@ export class ConversationService {
                     ok: false,
                     blocker: blocker("binding_store_unavailable", "Stored bindings could not be read."),
                 };
+            }
+            if (bindings.some(entry => entry.agentKey !== agentKey)) {
+                return { ok: false, blocker: blocker("agent_unavailable", "Change the Agent for the whole bot first.") };
             }
             const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const now = this.now();
@@ -533,7 +616,7 @@ export class ConversationService {
                 agentKey,
                 permissions: resolved.permissions,
                 ...(requestedChatType === "GROUP" && groupCleared
-                    ? { group: { enabled: true as const, clearedKnowledgeBases: groupCleared } }
+                    ? { group: { clearedKnowledgeBases: groupCleared } }
                     : {}),
                 revision: existing ? (targetChanged ? existing.revision + 1 : existing.revision) : 1,
                 generation: existing ? (targetChanged ? existing.generation + 1 : existing.generation) : 1,
@@ -548,6 +631,7 @@ export class ConversationService {
                   )
                 : [...bindings, binding];
             try {
+                if (targetChanged) this.invalidateContext?.(botId, chatId, now);
                 await this.store.save(botId, next);
             } catch {
                 return {
@@ -563,7 +647,7 @@ export class ConversationService {
         botIdInput: string,
         chatIdInput: string,
         commandMessageId: string,
-    ): Promise<{ ok: true; binding: ConversationBinding } | { ok: false; blocker: ConversationBlocker }> {
+    ): Promise<{ ok: true; binding: ConversationBinding | null } | { ok: false; blocker: ConversationBlocker }> {
         const botId = botIdInput.trim();
         const chatId = chatIdInput.trim();
         if (!botId || !chatId) {
@@ -572,7 +656,7 @@ export class ConversationService {
         if (!commandMessageId.trim()) {
             return { ok: false, blocker: blocker("reset_id_required", "A reset command id is required.") };
         }
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -584,6 +668,17 @@ export class ConversationService {
             }
             const existing = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             if (!existing) {
+                if (this.standard) {
+                    try {
+                        const settings = await this.standard.load(botId);
+                        if (settings?.enabled) {
+                            await this.standard.invalidate(botId, chatId, settings);
+                            return { ok: true, binding: null };
+                        }
+                    } catch {
+                        return { ok: false, blocker: blocker("standard_unavailable", "The Standard session could not be reset.") };
+                    }
+                }
                 return { ok: false, blocker: blocker("binding_missing", "This conversation has no verified Binding.") };
             }
             if (existing.lastResetCommandId === commandMessageId) {
@@ -613,7 +708,7 @@ export class ConversationService {
 
     async getBinding(botId: string, chatId: string): Promise<ConversationBinding | null> {
         if (!botId || !chatId) return null;
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             try {
                 const bindings = await this.store.load(botId);
                 return bindings.find((entry) => entry.botId === botId && entry.chatId === chatId) ?? null;
@@ -634,11 +729,13 @@ export class ConversationService {
 
     async removeBinding(botId: string, chatId: string): Promise<boolean> {
         if (!botId.trim() || !chatId.trim()) return false;
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             try {
                 const bindings = await this.store.load(botId);
                 const next = bindings.filter((entry) => !(entry.botId === botId && entry.chatId === chatId));
                 if (next.length === bindings.length) return false;
+                this.invalidateContext?.(botId, chatId, this.now());
+                await this.standard?.invalidate(botId, chatId);
                 await this.store.save(botId, next);
                 return true;
             } catch {
@@ -651,6 +748,7 @@ export class ConversationService {
         message: NormalizedInboundMessage,
         context: AuthorizedMessageContext,
         options?: {
+            isCurrent?: () => boolean;
             contextBuilder?: (input: {
                 binding: ConversationBinding;
                 sessionId: string;
@@ -682,11 +780,10 @@ export class ConversationService {
         if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
         if (!chatId) return blocked("chat_id_required", "A chat id is required.");
 
-        const lockKey = `${botId}\u0000${chatId}`;
         let bindings: ConversationBinding[];
         let binding: ConversationBinding | undefined;
         try {
-            const loaded = await this.serialize(lockKey, async () => {
+            const loaded = await this.serialize(botId, async () => {
                 const current = await this.store.load(botId);
                 return {
                     current,
@@ -694,9 +791,48 @@ export class ConversationService {
                 };
             });
             bindings = loaded.current;
+            if (bindings.some(entry => entry.agentKey !== bindings[0]?.agentKey)) {
+                return blocked("agent_unavailable", "Select one Agent for this bot before continuing.");
+            }
             binding = loaded.match;
+            if (binding && this.standard) {
+                const selected = await this.standard.load(botId);
+                if (selected && (!selected.enabled || selected.agentKey !== binding.agentKey)) {
+                    return blocked("agent_unavailable", "The selected Agent is disabled or differs from the Binding.");
+                }
+            }
         } catch {
             return blocked("binding_store_unavailable", "Stored bindings could not be read.");
+        }
+        if (!binding && this.standard && context.bot?.id === botId &&
+            (message.chat.type === "GROUP" || context.owner.chatId === chatId) && typeof message.text === "string" && !options?.contextBuilder) {
+            const ownerId = context.owner.userId;
+            const standard = this.standard;
+            const route = await this.serialize(botId, async () => {
+                const settings = await standard.load(botId);
+                if (!settings?.enabled) return null;
+                const hostSessionId = await standard.open(settings, chatId, ownerId);
+                if (!hostSessionId || (await this.store.load(botId)).some(entry => entry.chatId === chatId)) return null;
+                return { botId, chatId, projectId: "", agentKey: settings.agentKey, hostSessionId,
+                    bindingRevision: 0, bindingGeneration: 0 };
+            }).catch(() => null);
+            if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
+            if (!route) return blocked("standard_unavailable", "No verified Standard session is available.");
+            if (message.chat.type === "GROUP") {
+                const denial = await this.groupBlocker(botId, chatId, route.agentKey, route.projectId, route.hostSessionId);
+                if (denial) return blocked(denial.code, denial.detail);
+                if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
+            }
+            if (this.authorizes && !this.authorizes(botId, ownerId, context.owner.chatId)) {
+                return blocked("owner_changed", "Bot access is no longer verified.");
+            }
+            const response = await this.host.call("agent/call", {
+                sessionId: route.hostSessionId, message: message.text,
+            }).catch(() => null);
+            if (!isRecord(response) || response.sessionId !== route.hostSessionId || response.newChat !== false) {
+                return blocked("session_isolation_unproven", "The answer did not confirm the Standard session.", true);
+            }
+            return interpretAgentResponse(response, route);
         }
         if (!binding) {
             return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
@@ -738,7 +874,6 @@ export class ConversationService {
                 projectId: binding.projectId,
                 agentKey: binding.agentKey,
             },
-            { allowProjectReadOnly: binding.chatType === "PRIVATE" },
         );
         if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
         if (
@@ -798,8 +933,7 @@ export class ConversationService {
             }
             if (
                 !isRecord(createResponse) ||
-                createResponse.projectId !== binding.projectId ||
-                !this.commandMatches(createResponse, isolation.value)
+                !this.sessionMatches(createResponse, binding, sessionId)
             ) {
                 return blocked(
                     "session_placement_mismatch",
@@ -828,7 +962,7 @@ export class ConversationService {
             );
         }
 
-        const stillCurrent = await this.serialize(lockKey, async () => {
+        const stillCurrent = await this.serialize(botId, async () => {
             try {
                 const currentBindings = await this.store.load(botId);
                 const current = currentBindings.find(
@@ -855,7 +989,7 @@ export class ConversationService {
         const saveSessionIfNeeded = async (): Promise<boolean> => {
             if (!bindingsToSave) return true;
             try {
-                const saved = await this.serialize(lockKey, async () => {
+                const saved = await this.serialize(botId, async () => {
                     const currentBindings = await this.store.load(botId);
                     const current = currentBindings.find(
                         (entry) => entry.botId === botId && entry.chatId === chatId,
@@ -864,6 +998,7 @@ export class ConversationService {
                         !current ||
                         current.revision !== binding.revision ||
                         current.generation !== binding.generation ||
+                        (options?.isCurrent && !options.isCurrent()) ||
                         current.hostSessionId !== null
                     ) {
                         return false;
@@ -884,6 +1019,10 @@ export class ConversationService {
         let effectiveMessage = message.text ?? "";
         let contextFiles: StagedContextFile[] = [];
         if (options?.contextBuilder) {
+            if (message.chat.type === "GROUP") {
+                const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
+                if (denial) return blocked(denial.code, denial.detail);
+            }
             let built: Awaited<ReturnType<NonNullable<typeof options.contextBuilder>>>;
             try {
                 built = await options.contextBuilder({ binding, sessionId: hostSessionId });
@@ -935,6 +1074,25 @@ export class ConversationService {
             };
         }
 
+        if (options?.contextBuilder) {
+            const verified = await resolveIsolation(this.host, binding);
+            if (!verified.ok) return blocked(verified.blocker.code, verified.blocker.detail);
+            if (!samePermissions(verified.value.permissions, binding.permissions)) {
+                return blocked("permissions_changed", "Agent permissions changed during staging.");
+            }
+            const stored = await this.host.call("api/search/get_chat_session", { sessionId: hostSessionId });
+            if (!isRecord(stored) || !this.sessionMatches(stored, binding, hostSessionId)) {
+                return blocked("session_changed", "The host session changed during staging.");
+            }
+        }
+        if (message.chat.type === "GROUP") {
+            const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
+            if (denial) return blocked(denial.code, denial.detail);
+        }
+        if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
+        if (this.authorizes && !this.authorizes(botId, context.owner.userId, context.owner.chatId)) {
+            return blocked("owner_changed", "Bot access is no longer verified.");
+        }
         let callResponse: unknown;
         try {
             callResponse = await this.host.call("agent/call", {
@@ -961,6 +1119,9 @@ export class ConversationService {
         }
         if (!isRecord(callResponse)) {
             return blocked("agent_call_failed", "The host did not return an Agent response.", true);
+        }
+        if (callResponse.sessionId !== hostSessionId || callResponse.newChat === true) {
+            return blocked("session_isolation_unproven", "The answer did not confirm the Project session.", true);
         }
         const interpreted = interpretAgentResponse(callResponse, {
             botId,
@@ -1001,6 +1162,9 @@ export class ConversationService {
     ): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call/answer", {
@@ -1036,6 +1200,9 @@ export class ConversationService {
     async skipQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         try {
             await this.host.call("agent/call/stop", { sessionId: scope.hostSessionId });
         } catch {
@@ -1066,6 +1233,9 @@ export class ConversationService {
     async resumeEarlierTask(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call", {
@@ -1089,6 +1259,9 @@ export class ConversationService {
     async reconcileQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call/read", { sessionId: scope.hostSessionId, wait: false });
@@ -1140,6 +1313,9 @@ export class ConversationService {
     ): Promise<ConversationOutcome> {
         const checked = await this.verifyContinuation(scope);
         if (!checked.ok) return checked.outcome;
+        if (this.authorizes && !this.authorizes(scope.botId, scope.ownerUserId, scope.ownerChatId)) {
+            return blockedFor(scope, "owner_changed", "Bot access is no longer verified.", false);
+        }
         let response: unknown;
         try {
             response = await this.host.call("agent/call", {
@@ -1174,6 +1350,7 @@ export class ConversationService {
                 bindingGeneration: scope.bindingGeneration,
                 hostSessionId: scope.hostSessionId,
                 ownerUserId: scope.ownerUserId,
+                chatType: scope.chatType,
                 itemKind: "answer",
             });
         } catch {
@@ -1185,7 +1362,7 @@ export class ConversationService {
         if (!recheck.ok) {
             return { ok: false, outcome: blockedFor(scope, recheck.blocker.code, recheck.blocker.detail, false) };
         }
-        if (scope.ownerChatId !== scope.chatId) {
+        if (scope.chatType !== "GROUP" && scope.ownerChatId !== scope.chatId) {
             return {
                 ok: false,
                 outcome: blockedFor(scope, "question_scope_mismatch", "The pending question belongs to another owner chat.", false),
@@ -1200,7 +1377,7 @@ export class ConversationService {
         if (!botId || !chatId) {
             return { ok: false, blocker: blocker("binding_missing", "The delivery has no bound conversation.") };
         }
-        return this.serialize(`${botId}\u0000${chatId}`, async () => {
+        return this.serialize(botId, async () => {
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -1212,15 +1389,45 @@ export class ConversationService {
             }
             const binding = bindings.find((entry) => entry.botId === botId && entry.chatId === chatId);
             const commandReply = input.itemKind === "command";
+            let settings;
+            try {
+                settings = await this.standard?.load(botId);
+                if ((settings && (!settings.enabled || (input.agentKey && input.agentKey !== settings.agentKey))) ||
+                    (input.agentKey && bindings.some(entry => entry.agentKey !== input.agentKey))) {
+                    return { ok: false, blocker: blocker("agent_unavailable", "The selected Agent is unavailable.") };
+                }
+            } catch {
+                return { ok: false, blocker: blocker("agent_unavailable", "Agent settings could not be verified.") };
+            }
             const noticeReply = input.itemKind === "notice";
+            if (input.chatType === "GROUP" || binding?.chatType === "GROUP") {
+                if (!(await this.groupPolicy(botId, chatId))) {
+                    return { ok: false, blocker: blocker("group_disabled", "Group access is disabled.") };
+                }
+                if (!noticeReply && input.agentKey) {
+                    const denial = await this.groupBlocker(botId, chatId, input.agentKey, input.projectId, input.hostSessionId);
+                    if (denial) return { ok: false, blocker: denial };
+                }
+            }
             const unboundCommandSnapshot =
-                commandReply &&
+                (commandReply || noticeReply) &&
                 input.projectId === "" &&
                 input.agentKey === "" &&
                 input.bindingRevision === 0 &&
                 input.bindingGeneration === 0;
             if (!binding) {
                 if (unboundCommandSnapshot) return { ok: true };
+                if (this.standard && !input.projectId && input.hostSessionId) {
+                    try {
+                        if (settings?.sessions?.some(entry => entry.chatId === chatId && entry.ownerId === input.ownerUserId &&
+                            entry.sessionId === input.hostSessionId) &&
+                            settings.agentKey === input.agentKey && await this.standard.verify(settings, input.hostSessionId)) {
+                            return { ok: true };
+                        }
+                    } catch {
+                        return { ok: false, blocker: blocker("standard_unavailable", "Standard session verification failed.") };
+                    }
+                }
                 return {
                     ok: false,
                     blocker: blocker("binding_missing", "The conversation Binding no longer exists."),
@@ -1288,7 +1495,6 @@ export class ConversationService {
                     projectId: binding.projectId,
                     agentKey: binding.agentKey,
                 },
-                { allowProjectReadOnly: binding.chatType === "PRIVATE" },
             );
             if (!isolation.ok) return { ok: false, blocker: isolation.blocker };
             if (binding.chatType === "GROUP") {
@@ -1353,19 +1559,7 @@ export class ConversationService {
         });
     }
 
-    private commandMatches(
-        session: Record<string, any>,
-        expected: { extensionName: string; commandName: string },
-    ): boolean {
-        if (typeof session.extensionName !== "string" || typeof session.commandName !== "string") return false;
-        return session.extensionName === expected.extensionName && session.commandName === expected.commandName;
-    }
-
     private sessionMatches(session: Record<string, any>, binding: ConversationBinding, sessionId: string): boolean {
-        const storedSessionId = typeof session.sessionId === "string" ? session.sessionId : typeof session.id === "string" ? session.id : "";
-        if (storedSessionId !== sessionId) return false;
-        if (session.projectId !== binding.projectId) return false;
-        const agentKey = `${String(session.extensionName ?? "")}|${String(session.commandName ?? "")}`;
-        return agentKey === binding.agentKey;
+        return matchesSession(session, sessionId, binding.agentKey, binding.projectId);
     }
 }

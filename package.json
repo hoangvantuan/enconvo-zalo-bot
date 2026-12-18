@@ -35,7 +35,7 @@
     {
       "name": "compatibility_check",
       "title": "Check Host Compatibility",
-      "description": "Verify Enconvo Workspace, Project, Agent, tools, sources and Memory controls, then run correlated synthetic turns and report a redacted pass or blocked result.",
+      "description": "Verify Enconvo Workspace, Project, Agent, tools and sources, then run correlated synthetic turns using native Memory settings and report a redacted pass or blocked result.",
       "commandType": "command",
       "mode": "no-view"
     },
@@ -51,6 +51,71 @@
           "type": "password",
           "title": "Zalo Bot token",
           "description": "Official Zalo Bot Platform token. Stored encrypted as an Enconvo password preference; never logged or shown in status."
+        }
+      ]
+    },
+    {
+      "name": "bot_settings",
+      "title": "Apply Zalo Bot Settings",
+      "description": "Choose an action in settings, then run this command. Refresh the bot list after applying changes.",
+      "commandType": "command",
+      "mode": "no-view",
+      "preferences": [
+        {
+          "name": "selected_bot",
+          "type": "dropdown",
+          "title": "Bot · refresh to see current state",
+          "dataProxy": "zalo_bot/bot_choices",
+          "dataProxyConfig": { "needRefresh": true }
+        },
+        {
+          "name": "bot_action",
+          "type": "dropdown",
+          "title": "Action",
+          "default": "list",
+          "data": [
+            { "title": "List bots", "value": "list" },
+            { "title": "Add bot", "value": "add" },
+            { "title": "Edit connection", "value": "edit" },
+            { "title": "Enable bot", "value": "enable" },
+            { "title": "Disable bot", "value": "disable" },
+            { "title": "Select Agent", "value": "agent" },
+            { "title": "Set Project Binding", "value": "bind" },
+            { "title": "Enable Group", "value": "group_enable" },
+            { "title": "Disable Group", "value": "group_disable" },
+            { "title": "Set Group Project Binding", "value": "group_bind" },
+            { "title": "Remove Project Binding", "value": "unbind" }
+          ]
+        },
+        {
+          "name": "agent_key",
+          "type": "textfield",
+          "title": "Agent key",
+          "description": "Use extension|command with Select Agent. Changing Agent starts fresh sessions for all chats on the selected bot."
+        },
+        {
+          "name": "conversation_id",
+          "type": "textfield",
+          "title": "Conversation ID",
+          "description": "Exact chat ID for the selected bot. Changing its Binding starts a fresh session."
+        },
+        {
+          "name": "group_sources",
+          "type": "textfield",
+          "title": "Knowledge bases cleared for the whole Group",
+          "description": "Comma-separated IDs. Blank clears no sources. Group access remains gated pending real verification."
+        },
+        {
+          "name": "project_id",
+          "type": "textfield",
+          "title": "Project ID",
+          "description": "Required to set a Binding. Uses the bot's selected Agent."
+        },
+        {
+          "name": "connection_token",
+          "type": "password",
+          "title": "New token (add or edit only)",
+          "description": "Enter a new token here, never in chat. Add verifies a new bot and ignores the selection."
         }
       ]
     }

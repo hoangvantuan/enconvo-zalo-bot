@@ -79,6 +79,7 @@ export interface PersistedState {
     pendingOwner: PendingOwnerCandidate | null;
     usedCodeHashes: string[];
     /** True while the operator expects polling to run, including across host restarts. */
+    enabled: boolean;
     pollingDesired: boolean;
     webhook: WebhookConfig | null;
 }
@@ -98,6 +99,7 @@ export interface ProtectedSettings {
 }
 
 export interface OperatorStatus {
+    enabled: boolean;
     bot: VerifiedBot | null;
     tokenConfigured: boolean;
     polling: {
@@ -118,6 +120,8 @@ export interface ZaloBotApp {
     handleOperatorRequest(request: Request): Promise<Response>;
     handleWebhookRequest(request: Request): Promise<Response>;
     close(): Promise<void>;
+    isEnabled?(): boolean;
+    authorizes?(botId: string, userId: string, chatId: string): boolean;
     getAuthorizationSnapshot?(): Promise<{ bot: VerifiedBot | null; owner: OwnerRecord | null }>;
     getProtectedToken?(): Promise<string | null>;
 }

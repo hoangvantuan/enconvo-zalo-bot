@@ -100,6 +100,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
     }
 
     async function handleMessage(message: NormalizedInboundMessage): Promise<void> {
+        if (!state.enabled) return;
         const isTextEvent = message.eventName === "message.text.received" && message.text !== null;
         const normalizedText = isTextEvent ? normalizeCode(message.text ?? "") : null;
         const textHash = normalizedText ? hashCode(normalizedText) : null;
@@ -207,6 +208,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         const conversation = options.conversationStatus ? await options.conversationStatus(botId) : undefined;
         return {
             bot: state.bot,
+            enabled: state.enabled,
             tokenConfigured: Boolean(token),
             polling: {
                 running: polling.isRunning,
@@ -216,14 +218,14 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
             },
             webhook: {
                 configured: state.webhook !== null,
-                active: state.webhook !== null,
+                active: state.enabled && state.webhook !== null,
                 url: state.webhook?.url ?? null,
                 verificationOutcome: state.webhook?.verificationOutcome ?? null,
                 lastError: webhookLastError,
                 processedEvents: webhookProcessedEvents,
                 lastEventAt: webhookLastEventAt,
             },
-            intakeMode: polling.isRunning || state.pollingDesired ? "polling" : state.webhook ? "webhook" : "none",
+            intakeMode: !state.enabled ? "none" : polling.isRunning || state.pollingDesired ? "polling" : state.webhook ? "webhook" : "none",
             pairing: state.pairing,
             pendingOwner: state.pendingOwner,
             owner: state.owner,
@@ -443,7 +445,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
     async function handleWebhook(request: Request): Promise<Response> {
         if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
         const config = state.webhook;
-        if (!config || !state.bot) {
+        if (!state.enabled || !config || !state.bot) {
             log("warn", "webhook_rejected", { reason: "not_configured" });
             return json(403, { error: "invalid_secret" });
         }
@@ -503,7 +505,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         }
         try {
             await serialize(async () => {
-                if (!state.webhook || state.webhook.secret !== config.secret) {
+                if (!state.enabled || !state.webhook || state.webhook.secret !== config.secret) {
                     throw new WebhookRejectedError("not_configured");
                 }
                 if (!(await lease.acquire())) throw new WebhookRejectedError("listener_conflict");
@@ -533,7 +535,35 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         if (request.method === "GET" && pathname === "/operator/status") {
             return serialize(async () => json(200, await status()));
         }
-        if (request.method === "POST" && pathname === "/operator/token") {
+        if (request.method === "POST" && pathname === "/operator/bots/disable") {
+            await serialize(() => persistDraft(draft => { draft.enabled = false; }));
+            await polling.stop();
+            return json(200, { enabled: false });
+        }
+        if (request.method === "POST" && pathname === "/operator/bots/enable") {
+            return serialize(async () => {
+                const enable = async () => {
+                    if (!state.enabled) await persistDraft(draft => { draft.enabled = true; });
+                };
+                if (state.pollingDesired && !polling.isRunning) {
+                    const token = await settings.getToken().catch(() => null);
+                    if (!token || !state.bot) return json(409, { error: "token_not_configured" });
+                    const result = await polling.start(token, enable);
+                    if (!result.ok) return json(409, { error: result.reason });
+                } else {
+                    await enable();
+                }
+                return json(200, { enabled: true });
+            });
+        }
+        if (!state.enabled && pathname === "/operator/polling/restore") {
+            return json(200, { restored: false, status: await status() });
+        }
+        if (!state.enabled && (pathname.endsWith("/start") || pathname === "/operator/pairing/confirm")) {
+            return json(409, { error: "bot_disabled" });
+        }
+        const editing = pathname === "/operator/bots/edit";
+        if (request.method === "POST" && (pathname === "/operator/token" || editing)) {
             const parsed = await parseJson(request);
             if (!parsed.ok) return json(400, { error: "invalid_json" });
             const rawToken = parsed.body && typeof parsed.body === "object" ? (parsed.body as any).token : undefined;
@@ -584,7 +614,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 const changedBot = state.bot !== null && state.bot.id !== verified.id;
                 await persistDraft((draft) => {
                     draft.bot = verified;
-                    draft.pollingDesired = false;
+                    if (!editing) draft.pollingDesired = false;
                     if (changedBot) {
                         draft.owner = null;
                         draft.pairing = null;
@@ -592,6 +622,10 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                         draft.webhook = null;
                     }
                 });
+                if (editing && wasPolling && state.enabled) {
+                    const restarted = await polling.start(token);
+                    if (!restarted.ok) return json(409, { error: "token_updated_polling_stopped" });
+                }
                 log("info", "token_verified");
                 return json(200, await status());
             });
@@ -674,6 +708,7 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
                 }
                 await settings.deleteToken();
                 await persistDraft((draft) => {
+                    draft.enabled = true;
                     draft.bot = null;
                     draft.owner = null;
                     draft.pairing = null;
@@ -757,10 +792,14 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
             await polling.stop();
             await queue;
         },
+        isEnabled: () => state.enabled,
+        authorizes: (botId, userId, chatId) => state.enabled && state.bot?.id === botId &&
+            state.owner?.userId === userId && state.owner.chatId === chatId,
         async getAuthorizationSnapshot() {
-            return { bot: state.bot, owner: state.owner };
+            return { bot: state.bot, owner: state.enabled ? state.owner : null };
         },
         async getProtectedToken() {
+            if (!state.enabled) return null;
             try {
                 return await settings.getToken();
             } catch {

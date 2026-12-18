@@ -1,9 +1,4 @@
 import crypto from "node:crypto";
-import {
-    READ_MEMORY_KEY,
-    WRITE_MEMORY_KEY,
-    evaluateMemoryPolicy,
-} from "../memory-policy.ts";
 import type {
     CompatibilityAssertions,
     CompatibilityBlocker,
@@ -14,13 +9,12 @@ import type {
     CompatibilityStateStore,
     CompatibilityTarget,
     HostClient,
-    MemoryPolicy,
     NormalizedCompatibilityTarget,
     PersistedCompatibilityState,
     ResolvedCompatibilityTarget,
 } from "./types.ts";
 
-export { DEFAULT_MEMORY_POLICY, REQUIRED_PASSED_ASSERTIONS } from "./types.ts";
+export { REQUIRED_PASSED_ASSERTIONS } from "./types.ts";
 export type {
     CompatibilityAssertions,
     CompatibilityBlocker,
@@ -33,7 +27,6 @@ export type {
     CompatibilityTarget,
     CompatibilityTarget as CompatibilityTargetInput,
     HostClient,
-    MemoryPolicy,
     NormalizedCompatibilityTarget,
     PersistedCompatibilityState,
     ResolvedCompatibilityTarget,
@@ -42,7 +35,6 @@ export { FileCompatibilityStateStore } from "./store.ts";
 export { createHttpHostClient, HostRouteError } from "./host.ts";
 export { PLUGIN_VERSION } from "./version.ts";
 
-import { DEFAULT_MEMORY_POLICY } from "./types.ts";
 
 function sha256(value: string): string {
     return crypto.createHash("sha256").update(value).digest("hex");
@@ -55,10 +47,6 @@ function emptyAssertions(): CompatibilityAssertions {
         agentResolved: false,
         toolsResolved: false,
         sourcesResolved: false,
-        memoryControlsSeparate: false,
-        memoryPolicyMatches: false,
-        disabledAccessProven: false,
-        readOnlyNonLearningProven: false,
         sessionCreatedInProject: false,
         syntheticTurnCompleted: false,
         outputCorrelated: false,
@@ -131,9 +119,6 @@ function normalizeTarget(raw: unknown): { target: NormalizedCompatibilityTarget 
     const workspaceId =
         typeof raw.workspaceId === "string" && raw.workspaceId.trim() ? raw.workspaceId.trim() : undefined;
     const model = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : undefined;
-    const memoryInput = isRecord(raw.memory) ? raw.memory : {};
-    const read = memoryInput.read === undefined ? DEFAULT_MEMORY_POLICY.read : toBoolean(memoryInput.read);
-    const write = memoryInput.write === undefined ? DEFAULT_MEMORY_POLICY.write : toBoolean(memoryInput.write);
     return {
         target: {
             workspaceId,
@@ -141,7 +126,6 @@ function normalizeTarget(raw: unknown): { target: NormalizedCompatibilityTarget 
             agentKey,
             isolatedTestProject: true,
             model,
-            memory: { read, write },
         },
     };
 }
@@ -232,12 +216,9 @@ async function resolveTarget(
     }
     assertions.projectResolved = true;
 
-    // Agent config and Memory preference definitions.
     let configResponse: unknown;
-    let preferencesResponse: unknown;
     try {
         configResponse = await host.call("enconvo/get_command_config", { commandKey: target.agentKey });
-        preferencesResponse = await host.call("config/preferences", { commandKey: target.agentKey });
     } catch {
         return {
             assertions,
@@ -251,6 +232,12 @@ async function resolveTarget(
         };
     }
     const [extensionName, commandName] = target.agentKey.split("|") as [string, string];
+    if (configResponse.extensionName !== extensionName || configResponse.commandName !== commandName) {
+        return {
+            assertions,
+            blocker: { code: "agent_unresolved", detail: "The settings do not confirm the selected Agent." },
+        };
+    }
     assertions.agentResolved = true;
 
     const rawToolAccess = unwrapValue(configResponse.tool_access);
@@ -267,35 +254,6 @@ async function resolveTarget(
         webOnMiss: toBoolean(unwrapValue(configResponse.kb_web_on_miss)),
     };
     assertions.sourcesResolved = true;
-
-    const preferences =
-        isRecord(preferencesResponse) && Array.isArray(preferencesResponse.preferences)
-            ? preferencesResponse.preferences.filter(isRecord)
-            : [];
-    const requestedRead = target.memory.read;
-    const requestedWrite = target.memory.write;
-    assertions.memoryControlsSeparate =
-        preferences.some((pref) => pref.name === READ_MEMORY_KEY) &&
-        preferences.some((pref) => pref.name === WRITE_MEMORY_KEY);
-    const memoryResult = evaluateMemoryPolicy({
-        config: configResponse,
-        preferences,
-        allowProjectReadOnly: true,
-        requested: { read: requestedRead, write: requestedWrite },
-    });
-    if (!memoryResult.ok) {
-        return {
-            assertions,
-            blocker: {
-                code: memoryResult.code,
-                detail: memoryResult.detail,
-            },
-        };
-    }
-    const memory = memoryResult.policy;
-    assertions.memoryPolicyMatches = true;
-    assertions.disabledAccessProven = !memory.read && !memory.write;
-    assertions.readOnlyNonLearningProven = memory.read && !memory.write;
 
     const resolved: ResolvedCompatibilityTarget = {
         workspace: {
@@ -319,13 +277,6 @@ async function resolveTarget(
             policy: toolPolicy,
         },
         sources,
-        memory: {
-            read: memory.read,
-            write: memory.write,
-            scope: memory.scope,
-            defaults: { read: DEFAULT_MEMORY_POLICY.read, write: DEFAULT_MEMORY_POLICY.write },
-            controls: { readKey: READ_MEMORY_KEY, writeKey: WRITE_MEMORY_KEY },
-        },
     };
     return { resolved, assertions };
 }
@@ -376,7 +327,6 @@ function blockedReport(input: {
                     projectId: "",
                     agentKey: "",
                     isolatedTestProject: false,
-                    memory: { ...DEFAULT_MEMORY_POLICY },
                 } as NormalizedCompatibilityTarget),
             workspaceId: input.workspaceId ?? "",
             hostVersion: input.hostVersion,
@@ -582,23 +532,6 @@ async function startCheck(
         });
     }
     const target = normalized.target;
-
-    // Fail closed before touching a session when the operator asks for learning.
-    if (target.memory.write) {
-        return blockedReport({
-            checkId,
-            hostVersion: runtime.hostVersion,
-            pluginVersion: runtime.pluginVersion,
-            startedAt,
-            updatedAt: now(),
-            target,
-            assertions: emptyAssertions(),
-            blocker: {
-                code: "memory_write_not_allowed",
-                detail: "Memory write (learning) is not allowed for this compatibility check.",
-            },
-        });
-    }
 
     const resolution = await resolveTarget(runtime.host, target);
     if (resolution.blocker || !resolution.resolved) {
@@ -1072,7 +1005,7 @@ export function formatCompatibilityReport(report: CompatibilityReport): string {
     lines.push(`Versions: host=${report.hostVersion}, plugin=${report.pluginVersion}`);
     lines.push(`Check: ${report.checkId}`);
     if (report.resolved) {
-        const { workspace, project, agent, tools, sources, memory } = report.resolved;
+        const { workspace, project, agent, tools, sources } = report.resolved;
         lines.push(`Workspace: ${workspace.name} (${workspace.id})`);
         lines.push(`Project: ${project.title} (${project.id}), isolatedTestProject=${project.isolatedTestProject}`);
         lines.push(`Agent: ${agent.key}`);
@@ -1080,9 +1013,7 @@ export function formatCompatibilityReport(report: CompatibilityReport): string {
         lines.push(
             `Sources: kb_scope=${sources.kbScope}, attached=${sources.attachedKnowledgeBases.join(",") || "none"}, used=${sources.usedKnowledgeBases.join(",") || "none"}, forceUseKb=${sources.forceUseKb}, webOnMiss=${sources.webOnMiss}`,
         );
-        lines.push(`Memory read: ${memory.read} (default ${memory.defaults.read})`);
-        lines.push(`Memory write: ${memory.write} (default ${memory.defaults.write})`);
-        lines.push(`Memory scope: ${memory.scope ?? "unknown"}`);
+        lines.push("Memory: managed by Enconvo");
     }
     lines.push(`Synthetic turns: ${report.evidence.turnCount}`);
     lines.push(

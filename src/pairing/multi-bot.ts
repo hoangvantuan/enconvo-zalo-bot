@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import type { HostClient } from "../compatibility/types.ts";
+import { StandardSessions } from "../conversations/standard.ts";
 import {
     ConversationService,
     createEnconvoKvBindingStore,
@@ -95,9 +96,16 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             fetchImpl: options.fetchImpl,
             requestTimeoutMs: options.requestTimeoutMs,
         });
+        const store = new SqliteConversationStore(
+            options.inboxPath ?? path.join(options.dataDir, "state", "conversations.sqlite"),
+        );
         this.conversations = options.host
             ? new ConversationService({
                   host: options.host,
+                  invalidateContext: (botId, chatId, now) => store.invalidateContext(botId, chatId, now),
+                  standard: new StandardSessions(options.native, options.host),
+                  authorizes: (botId, userId, chatId) =>
+                      (this.scopedApps.get(botId) ?? this.legacyApp)?.authorizes?.(botId, userId, chatId) === true,
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
                   timeZone: options.timeZone,
@@ -105,17 +113,14 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
               })
             : null;
         if (this.conversations) {
-            const store = new SqliteConversationStore(
-                options.inboxPath ?? path.join(options.dataDir, "state", "conversations.sqlite"),
-            );
             this.pipeline = new ConversationPipeline({
                 store,
                 conversations: this.conversations,
-                sendMessage: async (input) => this.zalo.sendMessage(input.token, input.chatId, input.text),
+                sendMessage: async (input) => this.enabledTransport(input.botId).sendMessage(input.token, input.chatId, input.text),
                 sendPhoto: async (input) =>
-                    this.zalo.sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                    this.enabledTransport(input.botId).sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
                 sendFile: async (input) =>
-                    this.zalo.sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                    this.enabledTransport(input.botId).sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
                 native: options.native,
                 dataDir: options.dataDir,
                 media: options.media,
@@ -133,6 +138,12 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         } else {
             this.pipeline = null;
         }
+    }
+
+    private enabledTransport(botId: string): ZaloBotApi {
+        const app = this.scopedApps.get(botId) ?? this.legacyApp;
+        if (!app?.isEnabled?.()) throw new Error("bot_disabled");
+        return this.zalo;
     }
 
     private async resolveAppForBotId(botId: string): Promise<ZaloBotApp | null> {
@@ -308,7 +319,19 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         }
     }
 
+    private changes = Promise.resolve();
+
     async handleOperatorRequest(request: Request): Promise<Response> {
+        const path = new URL(request.url).pathname;
+        if (request.method !== "POST" || !/^\/operator\/(bots\/|token$|disconnect$|polling\/|webhook\/)/.test(path)) {
+            return this.handleRequest(request);
+        }
+        const result = this.changes.then(() => this.handleRequest(request));
+        this.changes = result.then(() => undefined, () => undefined);
+        return result;
+    }
+
+    private async handleRequest(request: Request): Promise<Response> {
         const url = new URL(request.url);
         const pathname = url.pathname;
         const rawText =
@@ -337,11 +360,34 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             selector = body.botId.trim();
         }
 
+        if (request.method === "GET" && pathname === "/operator/bots/list") {
+            const ids = this.allBotIds(await this.discoverBots()).sort();
+            const bots = await Promise.all(ids.map(async id => {
+                const app = await this.resolveAppForBotId(id);
+                if (!app?.isEnabled) throw new Error("bot_not_found");
+                return { id, enabled: app.isEnabled() };
+            }));
+            return json(200, { bots });
+        }
+        if (pathname.startsWith("/operator/bots/") && pathname !== "/operator/bots/add" && !selectorProvided) {
+            return json(409, { error: "bot_selection_required" });
+        }
+        if (request.method === "POST" && pathname === "/operator/bots/edit") {
+            if (!this.allBotIds(await this.discoverBots()).includes(selector)) {
+                return json(404, { error: "bot_not_found" });
+            }
+            return this.handleToken(request, rawText, body, bodyParsed, true, selector);
+        }
+        if (request.method === "POST" && pathname === "/operator/bots/add") {
+            if (selectorProvided) return json(400, { error: "invalid_bot_selection" });
+            const tokenRequest = new Request("http://enconvo.local/operator/token", { method: "POST" });
+            return this.handleToken(tokenRequest, rawText, body, bodyParsed, false, "", true);
+        }
         if (request.method === "POST" && pathname === "/operator/token") {
             return this.handleToken(request, rawText, body, bodyParsed, selectorProvided, selector);
         }
 
-        if (pathname.startsWith("/operator/binding/")) {
+        if (pathname.startsWith("/operator/group/") || pathname === "/operator/agent/set" || pathname.startsWith("/operator/binding/")) {
             return this.handleBindingPath(pathname, body, selectorProvided, selector);
         }
 
@@ -415,6 +461,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         bodyParsed: boolean,
         selectorProvided: boolean,
         selector: string,
+        addOnly = false,
     ): Promise<Response> {
         if (!bodyParsed) {
             return this.forward(await this.getLegacyApp(), request, rawText);
@@ -442,6 +489,10 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
 
         const discovered = await this.discoverBots();
         const allIds = this.allBotIds(discovered);
+        if (!addOnly && !selectorProvided && allIds.length > 1) {
+            return json(409, { error: "bot_selection_required" });
+        }
+        if (addOnly && allIds.includes(verified.id)) return json(409, { error: "bot_already_exists" });
         const isLegacy = verified.id === discovered.legacyBotId;
         const isScoped = discovered.scopedBotIds.includes(verified.id);
         const useLegacy =
@@ -476,6 +527,29 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         const botId = selection.botId;
         const params = body;
 
+        if (pathname === "/operator/group/set" || pathname === "/operator/group/get") {
+            const chatId = typeof params.chatId === "string" ? params.chatId.trim() : "";
+            if (!chatId) return json(400, { error: "chat_id_required" });
+            if (pathname === "/operator/group/set") {
+                const cleared = params.groupClearedKnowledgeBases ?? [];
+                if (typeof params.enabled !== "boolean" || !Array.isArray(cleared) ||
+                    cleared.some(value => typeof value !== "string" || !value.trim())) {
+                    return json(400, { error: "invalid_group_settings" });
+                }
+                if (params.enabled && this.options.groupsMode !== "simulated") return json(409, { error: "groups_disabled" });
+                const saved = await this.conversations.setGroup(botId, chatId, params.enabled, cleared);
+                if (!saved) return json(409, { error: "group_settings_unavailable" });
+            }
+            const policy = await this.conversations.groupPolicy(botId, chatId);
+            return json(200, { botId, enabled: !!policy, groupClearedKnowledgeBases: policy ?? [] });
+        }
+        if (pathname === "/operator/agent/set") {
+            if (typeof params.agentKey !== "string" || typeof params.enabled !== "boolean") {
+                return json(400, { error: "invalid_agent_settings" });
+            }
+            const saved = await this.conversations.setAgent(botId, params.agentKey.trim(), params.enabled);
+            return saved ? json(200, { botId, enabled: params.enabled }) : json(409, { error: "agent_unresolved" });
+        }
         if (pathname === "/operator/binding/set") {
             const result = await this.conversations.setBinding({
                 botId,

@@ -237,9 +237,8 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
                 return "ignored";
             }
-            binding = await this.conversations.getBinding(botId, message.chat.id);
-            if (!binding || binding.chatType !== "GROUP") {
-                this.log("warn", "group_message_rejected", { botId, code: "unbound_group" });
+            if (!(await this.conversations.groupPolicy(botId, message.chat.id))) {
+                this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";
             }
             const mentioned =
@@ -257,7 +256,7 @@ export class ConversationPipeline {
         } else if (message.chat.id !== owner.chatId) {
             return "ignored";
         }
-        if (!binding && mediaDescriptor && !isGroup) {
+        if (mediaDescriptor) {
             binding = await this.conversations.getBinding(botId, message.chat.id);
         }
         const textValue = typeof message.text === "string" ? message.text : "";
@@ -742,6 +741,7 @@ export class ConversationPipeline {
         const pending = this.store.getActivePendingQuestion(row.botId, row.chatId);
         if (pending) {
             const scoped = await this.pendingScopeIsCurrent(row, pending);
+            if (this.store.getInbox(row.seq)?.status !== "running") return;
             if (!scoped) {
                 const now = this.now();
                 this.store.clearPendingQuestions(row.botId, row.chatId, now, "scope_mismatch");
@@ -779,6 +779,7 @@ export class ConversationPipeline {
         blockCode: string | null = null,
         itemKind: "answer" | "command" | "notice" = "command",
     ): Promise<void> {
+        if (this.store.getInbox(row.seq)?.status !== "running") return;
         const chunks = splitUnicodeText(text, 2000);
         this.store.savePluginReply(row.seq, this.routingForRow(row, binding), chunks, this.now(), blockCode, itemKind);
         if (blockCode) {
@@ -889,9 +890,9 @@ export class ConversationPipeline {
     private async pendingScopeIsCurrent(row: StoredInboundMessage, pending: StoredPendingQuestion): Promise<boolean> {
         if (pending.botId !== row.botId || pending.chatId !== row.chatId) return false;
         if (pending.ownerUserId !== row.ownerUserId || pending.ownerChatId !== row.ownerChatId) return false;
-        if (pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
+        if (row.chatType !== "GROUP" && pending.kind !== "attachment" && pending.ownerChatId !== pending.chatId) return false;
         const binding = await this.conversations.getBinding(row.botId, row.chatId);
-        if (!binding) return false;
+        if (!binding) return !pending.projectId && !!pending.hostSessionId;
         if (binding.projectId !== pending.projectId || binding.agentKey !== pending.agentKey) return false;
         if (binding.revision !== pending.bindingRevision || binding.generation !== pending.bindingGeneration) return false;
         if (pending.kind === "attachment") {
@@ -905,12 +906,14 @@ export class ConversationPipeline {
         auth: AuthorizationSnapshot,
         overrides?: { text?: string; attachments?: StoredAttachment[] },
     ): Promise<void> {
+        const isCurrent = () => this.store.getInbox(row.seq)?.status === "running";
+        if (!isCurrent()) return;
         const storedAttachments = this.store.getAttachmentsForMessage(row.botId, row.messageId);
         let selectedAttachments = overrides?.attachments ?? storedAttachments;
         let effectiveText = overrides?.text ?? row.text ?? "";
         if (selectedAttachments.length > 0) {
             const validated = await this.validateAttachmentsForRow(row, selectedAttachments);
-            if (!validated.ok) return;
+            if (!validated.ok || !isCurrent()) return;
             const binding = validated.binding;
             if (effectiveText.trim().length === 0) {
                 const refs = selectedAttachments.map((entry) => entry.attachmentRef);
@@ -933,6 +936,7 @@ export class ConversationPipeline {
                     chatId: row.chatId,
                     binding,
                 });
+                if (!isCurrent()) return;
                 if (selection.kind === "ambiguous") {
                     await this.askAttachmentChoice(row, binding, selection.candidates);
                     return;
@@ -972,6 +976,7 @@ export class ConversationPipeline {
                 const attachmentsForTurn = selectedAttachments;
                 const baseText = effectiveText;
                 outcome = await this.conversations.handleMessage(message, context, {
+                    isCurrent,
                     contextBuilder: async ({ binding, sessionId }) => {
                         const built = await media.buildTurnContext({
                             baseText,
@@ -989,7 +994,7 @@ export class ConversationPipeline {
                     },
                 });
             } else {
-                outcome = await this.conversations.handleMessage(message, context);
+                outcome = await this.conversations.handleMessage(message, context, { isCurrent });
             }
         } catch {
             outcome = {
@@ -1003,9 +1008,10 @@ export class ConversationPipeline {
                 agentCalled: false,
             };
         }
+        if (!isCurrent()) return;
         if (outcome.status === "completed" && selectedAttachments.length > 0 && this.media) {
             const binding = await this.conversations.getBinding(row.botId, row.chatId);
-            if (binding) {
+            if (binding && isCurrent()) {
                 this.media.recordContext({
                     botId: row.botId,
                     chatId: row.chatId,
@@ -1052,6 +1058,7 @@ export class ConversationPipeline {
         return {
             botId: pending.botId,
             chatId: pending.chatId,
+            chatType: row.chatType,
             ownerUserId: pending.ownerUserId,
             ownerChatId: pending.ownerChatId,
             projectId: pending.projectId,
@@ -1424,6 +1431,17 @@ export class ConversationPipeline {
         outcome: ConversationOutcome,
         pending: StoredPendingQuestion | null,
     ): Promise<void> {
+        if (row.chatType === "GROUP" && (outcome.status === "completed" || outcome.status === "question")) {
+            const denial = await this.conversations.groupBlocker(row.botId, row.chatId, outcome.agentKey,
+                outcome.projectId, outcome.hostSessionId, { phase: "result", outcome });
+            if (denial && this.store.getInbox(row.seq)?.status === "running") {
+                if (pending) this.store.clearPendingQuestions(row.botId, row.chatId, this.now());
+                const binding = await this.conversations.getBinding(row.botId, row.chatId);
+                await this.persistPluginReply(row, binding, "This result is withheld pending review in Enconvo.",
+                    denial.code, "notice");
+                return;
+            }
+        }
         const afterTurn = this.store.getInbox(row.seq);
         if (!afterTurn || afterTurn.status !== "running") return;
         const now = this.now();
@@ -1659,6 +1677,7 @@ export class ConversationPipeline {
                 bindingGeneration: item.bindingGeneration,
                 hostSessionId: item.hostSessionId,
                 ownerUserId: item.ownerUserId,
+                chatType: item.chatType,
                 itemKind: item.itemKind,
             });
         } catch {
@@ -1668,6 +1687,13 @@ export class ConversationPipeline {
             };
         }
         if (!recheck.ok) return { ok: false, code: recheck.blocker.code };
+        if (item.chatType === "GROUP" && item.itemKind === "answer") {
+            const denial = await this.conversations.groupBlocker(item.botId, item.chatId, item.agentKey,
+                item.projectId, item.hostSessionId, {
+                    phase: "delivery", text: item.text, fileName: item.mediaFileName, sha256: item.mediaSha256,
+                });
+            if (denial) return { ok: false, code: denial.code };
+        }
         return { ok: true, token };
     }
 
@@ -1687,11 +1713,13 @@ export class ConversationPipeline {
                 if (!this.media) throw new Error("media_transport_unavailable");
                 const bytes = await this.media.readCipherFile(item.mediaCipherFile);
                 if (!bytes) throw new Error("media_payload_missing");
+                const refreshed = await this.authorizeDelivery(item);
+                if (!refreshed.ok) return this.withholdItem(item, refreshed.code);
                 const sender = item.mediaKind === "image" ? this.sendPhoto : this.sendFile;
                 if (!sender) throw new Error("media_transport_unavailable");
                 result = await sender({
                     botId: item.botId,
-                    token: authorized.token,
+                    token: refreshed.token,
                     chatId: item.chatId,
                     bytes,
                     fileName: item.mediaFileName ?? (item.mediaKind === "image" ? "image.jpg" : "document.pdf"),
@@ -1803,14 +1831,9 @@ export class ConversationPipeline {
         } catch {
             binding = null;
         }
-        if (
-            !binding ||
-            binding.chatType !== "GROUP" ||
-            binding.revision !== item.bindingRevision ||
-            binding.generation !== item.bindingGeneration
-        ) {
-            return;
-        }
+        if (binding ? binding.chatType !== "GROUP" || binding.revision !== item.bindingRevision ||
+            binding.generation !== item.bindingGeneration : item.projectId !== "" || item.bindingRevision !== 0) return;
+        if (!(await this.conversations.groupPolicy(item.botId, item.chatId))) return;
         try {
             await this.sendMessage({
                 botId: item.botId,
