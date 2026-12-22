@@ -1,5 +1,7 @@
 # Bind Projects to conversations, not to the bot
 
+The Group release gate is superseded by [ADR 0007](0007-owner-only-groups-without-clearance.md).
+
 The same bot serves multiple groups and the owner's private chat. Bind each explicitly in Enconvo by verified bot and chat identity, never by group name or the last active Project. Keep one agent per bot and one session per conversation, even when two conversations share a Project.
 
 ## Consequences for issue #1

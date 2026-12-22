@@ -805,3 +805,30 @@ test("duplicate reset and maintenance intake are deduplicated by bot and message
         fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
+
+test("an owner Group reply over webhook is answered whatever shape Zalo gives the undocumented reply field", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.WebhookA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithProjects();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-webhook-group-reply-"));
+    let harness: MultiHarness | null = null;
+    try {
+        harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+        await setupWebhookBot(harness, fake, enconvo, { token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, projectId: "proj-alpha" });
+        assert.equal((await harness.call({ action: "agent/set", agentKey: AGENT, enabled: true })).status, 200);
+        const event = groupText("@bot.WebhookA tiếp tục", OWNER_A, "group-1", "m-group-reply");
+        // Zalo documents no reply field; whatever it sends must not drop the owner's message.
+        (event.message as Record<string, unknown>).reply_to_message = { message_id: "bot-msg", text: "quoted" };
+        assert.equal((await sendWebhook(harness, fake, TOKEN_A, event)).status, 200);
+        await waitFor(
+            () => fake.callsFor("sendMessage", TOKEN_A).some((call) => call.body?.chat_id === "group-1"),
+            "group reply delivered",
+        );
+    } finally {
+        await harness?.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});

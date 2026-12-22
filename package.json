@@ -81,8 +81,6 @@
             { "title": "Disable bot", "value": "disable" },
             { "title": "Select Agent", "value": "agent" },
             { "title": "Set Project Binding", "value": "bind" },
-            { "title": "Enable Group", "value": "group_enable" },
-            { "title": "Disable Group", "value": "group_disable" },
             { "title": "Set Group Project Binding", "value": "group_bind" },
             { "title": "Remove Project Binding", "value": "unbind" }
           ]
@@ -98,12 +96,6 @@
           "type": "textfield",
           "title": "Conversation ID",
           "description": "Exact chat ID for the selected bot. Changing its Binding starts a fresh session."
-        },
-        {
-          "name": "group_sources",
-          "type": "textfield",
-          "title": "Knowledge bases cleared for the whole Group",
-          "description": "Comma-separated IDs. Blank clears no sources. Group access remains gated pending real verification."
         },
         {
           "name": "project_id",

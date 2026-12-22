@@ -56,7 +56,7 @@ export interface ZaloBotMultiRuntimeOptions {
     deliveryRetryBaseMs?: number;
     deliveryMaxAttempts?: number;
     timeZone?: string;
-    groupsMode?: "disabled" | "simulated";
+    groupsMode?: "disabled" | "enabled";
     media?: ZaloBotMediaOptions;
 }
 
@@ -109,7 +109,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   store: createEnconvoKvBindingStore(options.native),
                   now: options.now,
                   timeZone: options.timeZone,
-                  groupsMode: options.groupsMode === "simulated" ? "simulated" : "disabled",
+                  groupsMode: options.groupsMode === "disabled" ? "disabled" : "enabled",
               })
             : null;
         if (this.conversations) {
@@ -213,7 +213,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
             pairingCodeTtlMs: this.options.pairingCodeTtlMs,
             requestTimeoutMs: this.options.requestTimeoutMs,
             onAuthorizedMessage: this.authorizedHandler.bind(this),
-            allowGroups: this.options.groupsMode === "simulated",
+            allowGroups: this.pipeline !== null && this.options.groupsMode !== "disabled",
             conversationStatus: async (botId: string | null) => {
                 if (!this.pipeline || !botId) return undefined;
                 return this.pipeline.summary(botId) as unknown as Record<string, unknown>;
@@ -527,22 +527,6 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         const botId = selection.botId;
         const params = body;
 
-        if (pathname === "/operator/group/set" || pathname === "/operator/group/get") {
-            const chatId = typeof params.chatId === "string" ? params.chatId.trim() : "";
-            if (!chatId) return json(400, { error: "chat_id_required" });
-            if (pathname === "/operator/group/set") {
-                const cleared = params.groupClearedKnowledgeBases ?? [];
-                if (typeof params.enabled !== "boolean" || !Array.isArray(cleared) ||
-                    cleared.some(value => typeof value !== "string" || !value.trim())) {
-                    return json(400, { error: "invalid_group_settings" });
-                }
-                if (params.enabled && this.options.groupsMode !== "simulated") return json(409, { error: "groups_disabled" });
-                const saved = await this.conversations.setGroup(botId, chatId, params.enabled, cleared);
-                if (!saved) return json(409, { error: "group_settings_unavailable" });
-            }
-            const policy = await this.conversations.groupPolicy(botId, chatId);
-            return json(200, { botId, enabled: !!policy, groupClearedKnowledgeBases: policy ?? [] });
-        }
         if (pathname === "/operator/agent/set") {
             if (typeof params.agentKey !== "string" || typeof params.enabled !== "boolean") {
                 return json(400, { error: "invalid_agent_settings" });

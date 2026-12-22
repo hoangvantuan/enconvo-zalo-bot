@@ -47,20 +47,6 @@ export class StandardSessions {
         return { ...value, sessions: value.sessions ?? (value.session ? [value.session] : []), session: undefined };
     }
 
-    async groupPolicy(botId: string, chatId: string): Promise<string[] | null> {
-        const raw = await this.native.KV.get(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), null);
-        if (raw === null) return null;
-        const policy = JSON.parse(String(await this.native.EncryptUtils.decrypt(raw)));
-        if (policy?.botId !== botId || policy.chatId !== chatId || policy.enabled !== true ||
-            !Array.isArray(policy.cleared) || policy.cleared.some((entry: unknown) => typeof entry !== "string" || !entry)) return null;
-        return policy.cleared;
-    }
-
-    async saveGroup(botId: string, chatId: string, enabled: boolean, cleared: string[]): Promise<void> {
-        const encrypted = await this.native.EncryptUtils.encrypt(JSON.stringify({ botId, chatId, enabled, cleared }));
-        await this.native.KV.set(botStateKey(botId) + ":group:" + encodeURIComponent(chatId), String(encrypted));
-    }
-
     private async save(settings: Settings): Promise<void> {
         const encrypted = await this.native.EncryptUtils.encrypt(JSON.stringify(settings));
         await this.native.KV.set(botStateKey(settings.botId) + ":agent", String(encrypted));

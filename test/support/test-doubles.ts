@@ -469,7 +469,7 @@ export async function startMultiHarness(options: {
     inboxPath?: string;
     now?: () => number;
     timeZone?: string;
-    groupsMode?: "disabled" | "simulated";
+    groupsMode?: "disabled" | "enabled";
     media?: ZaloBotMediaOptions;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));

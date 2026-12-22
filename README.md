@@ -12,7 +12,7 @@ Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://
 | Multiple isolated bots | Ready | Separate encrypted token slots, state, leases, and owner pairing per `botId` |
 | Private chat commands | Ready | `/status` (read-only) and `/new` (fresh session) |
 | HTTPS webhook intake | Beta / unverified live | Implemented and tested against local doubles; public HTTPS ingress not yet tested live |
-| Group chats | Disabled | Tracked in [#16](https://github.com/hoangvantuan/enconvo-zalo-bot/issues/16) |
+| Group chats | Owner-only: mention or reply to the bot in any Group it belongs to | See [ADR 0007](docs/adr/0007-owner-only-groups-without-clearance.md) |
 | Native setup UI wizard | Not yet built | Initial setup runs via Enconvo's Local API or with an Enconvo Agent using the bundled skill |
 
 ## Requirements

@@ -35,7 +35,7 @@ export interface ConversationServiceOptions {
     now?: () => number;
     createId?: () => string;
     timeZone?: string;
-    groupsMode?: "disabled" | "simulated";
+    groupsMode?: "disabled" | "enabled";
 }
 
 interface ResolvedIsolation {
@@ -91,16 +91,6 @@ function samePermissions(left: BindingPermissions, right: BindingPermissions): b
 
 function blocker(code: string, detail: string): ConversationBlocker {
     return { code, detail };
-}
-
-function groupSourcesCleared(permissions: BindingPermissions, cleared: string[]): boolean {
-    const allowed = new Set(cleared);
-    const sources = permissions.sources;
-    if (sources.kbScope === "all" || sources.webOnMiss) return false;
-    if (sources.kbScope !== "only_chosen" && sources.kbScope !== "none") return false;
-    const used = [...sources.attachedKnowledgeBases, ...sources.usedKnowledgeBases];
-    if (used.some((entry) => !allowed.has(entry))) return false;
-    return true;
 }
 
 type OutcomeScope = {
@@ -393,7 +383,7 @@ export class ConversationService {
     private readonly now: () => number;
     private readonly createId: () => string;
     private readonly timeZone?: string;
-    private readonly groupsMode: "disabled" | "simulated";
+    private readonly groupsMode: "disabled" | "enabled";
     private readonly locks = new Map<string, Promise<void>>();
 
     constructor(options: ConversationServiceOptions) {
@@ -405,7 +395,7 @@ export class ConversationService {
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
         this.timeZone = options.timeZone;
-        this.groupsMode = options.groupsMode === "simulated" ? "simulated" : "disabled";
+        this.groupsMode = options.groupsMode === "disabled" ? "disabled" : "enabled";
     }
 
     private serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -435,8 +425,7 @@ export class ConversationService {
                 const resolved = await resolveIsolation(this.host, {
                     workspaceId: binding.workspaceId, projectId: binding.projectId, agentKey,
                 });
-                if (!resolved.ok || (binding.chatType === "GROUP" &&
-                    !groupSourcesCleared(resolved.value.permissions, binding.group?.clearedKnowledgeBases ?? []))) return false;
+                if (!resolved.ok) return false;
                 next.push({
                     ...binding, agentKey, permissions: resolved.value.permissions,
                     revision: binding.revision + 1, generation: binding.generation + 1,
@@ -452,66 +441,14 @@ export class ConversationService {
         }).catch(() => false);
     }
 
-    async groupPolicy(botId: string, chatId: string): Promise<string[] | null> {
-        if (!this.standard || this.groupsMode !== "simulated") return null;
-        return this.standard.groupPolicy(botId, chatId).catch(() => null);
+    /** Groups are always on for the verified owner; leaving the Group is how access ends (ADR 0007). */
+    groupAllowed(): boolean {
+        return this.standard !== null && this.standard !== undefined && this.groupsMode === "enabled";
     }
 
-    async groupBlocker(
-        botId: string, chatId: string, agentKey: string, projectId: string, sessionId: string,
-        output?: { phase: "result"; outcome: ConversationOutcome } |
-            { phase: "delivery"; text: string; fileName: string | null; sha256: string | null },
-    ): Promise<ConversationBlocker | null> {
-        const cleared = await this.groupPolicy(botId, chatId);
-        if (!cleared) return blocker("group_disabled", "Group access is disabled.");
-        const uncertain = blocker("group_source_not_cleared", "Whole-Group clearance could not be established.");
-        const audience = { botId, chatId, agentKey, projectId: projectId || null, sessionId, clearedKnowledgeBases: cleared };
-        if (output) {
-            try {
-                return await this.host.authorizeGroup?.({ ...audience, ...output }) === true ? null : uncertain;
-            } catch {
-                return uncertain;
-            }
-        }
-        const config = await this.host.call("enconvo/get_command_config", { commandKey: agentKey }).catch(() => null);
-        if (!isRecord(config) || config.extensionName + "|" + config.commandName !== agentKey) return uncertain;
-        const scope = unwrapValue(config.kb_scope);
-        const web = unwrapValue(config.kb_web_on_miss);
-        if ((scope !== "none" && scope !== "only_chosen") || (web !== false && web !== "false")) return uncertain;
-        for (const field of [config.attached_knowledge_base, config.used_knowledge_bases]) {
-            const sources = unwrapValue(field);
-            if (!Array.isArray(sources) || sources.some(id => typeof id !== "string" || !cleared.includes(id))) return uncertain;
-        }
-        try {
-            const allowed = await this.host.authorizeGroup?.({
-                ...audience, phase: "retrieval", allSourcesIncludingMemory: true, config,
-            });
-            return allowed === true ? null : uncertain;
-        } catch {
-            return uncertain;
-        }
-    }
-
-    async setGroup(botId: string, chatId: string, enabled: boolean, sources: string[]): Promise<boolean> {
-        const standard = this.standard;
-        if (!standard || (enabled && this.groupsMode !== "simulated")) return false;
-        return this.serialize(botId, async () => {
-            const cleared = [...new Set(sources.map(source => source.trim()))].sort();
-            const previous = await standard.groupPolicy(botId, chatId);
-            if (JSON.stringify(previous) === JSON.stringify(enabled ? cleared : null)) return true;
-            if (previous) await standard.saveGroup(botId, chatId, false, []);
-            this.invalidateContext?.(botId, chatId, this.now());
-            await standard.invalidate(botId, chatId);
-            const bindings = await this.store.load(botId);
-            const binding = bindings.find(entry => entry.botId === botId && entry.chatId === chatId);
-            if (binding?.chatType === "GROUP" && binding.hostSessionId) {
-                await this.store.save(botId, bindings.map(entry => entry === binding ? {
-                    ...entry, hostSessionId: null, generation: entry.generation + 1, updatedAt: this.now(),
-                } : entry));
-            }
-            if (enabled) await standard.saveGroup(botId, chatId, true, cleared);
-            return true;
-        }).catch(() => false);
+    /** Group gate before retrieval, result and delivery. */
+    async groupBlocker(_botId: string, _chatId: string): Promise<ConversationBlocker | null> {
+        return this.groupAllowed() ? null : blocker("group_disabled", "Group access is disabled.");
     }
 
     async setBinding(input: BindingSetInput): Promise<BindingSetResult> {
@@ -525,28 +462,26 @@ export class ConversationService {
         if (!chatId) return { ok: false, blocker: blocker("chat_id_required", "A chat id is required.") };
         if (!projectId) return { ok: false, blocker: blocker("project_id_required", "A Project id is required.") };
         const requestedChatType = input.chatType === undefined ? "PRIVATE" : input.chatType;
-        if (requestedChatType === "GROUP" && this.groupsMode !== "simulated") {
+        if (requestedChatType === "GROUP" && this.groupsMode !== "enabled") {
             return {
                 ok: false,
-                blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
             };
         }
         if (requestedChatType !== "PRIVATE" && requestedChatType !== "GROUP") {
-            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private or simulated group bindings are enabled.") };
+            return { ok: false, blocker: blocker("chat_type_unsupported", "Only private or Group bindings are supported.") };
         }
         let groupCleared: string[] | null = null;
         if (requestedChatType === "GROUP") {
-            if (!Array.isArray(input.groupClearedKnowledgeBases)) {
-                return {
-                    ok: false,
-                    blocker: blocker("group_sources_required", "Group bindings require explicitly cleared knowledge bases."),
-                };
+            const listed = input.groupClearedKnowledgeBases ?? [];
+            if (!Array.isArray(listed)) {
+                return { ok: false, blocker: blocker("group_sources_invalid", "Cleared group knowledge bases must be a list.") };
             }
-            const normalized = input.groupClearedKnowledgeBases
+            const normalized = listed
                 .filter((entry): entry is string => typeof entry === "string")
                 .map((entry) => entry.trim())
                 .filter((entry) => entry.length > 0);
-            if (normalized.length !== input.groupClearedKnowledgeBases.length) {
+            if (normalized.length !== listed.length) {
                 return {
                     ok: false,
                     blocker: blocker("group_sources_invalid", "Cleared group knowledge bases must be non-empty strings."),
@@ -574,15 +509,6 @@ export class ConversationService {
                 return { ok: false, blocker: isolation.blocker };
             }
             const resolved = isolation.value;
-            if (requestedChatType === "GROUP" && !groupSourcesCleared(resolved.permissions, groupCleared ?? [])) {
-                return {
-                    ok: false,
-                    blocker: blocker(
-                        "group_source_not_cleared",
-                        "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
-                    ),
-                };
-            }
             let bindings: ConversationBinding[];
             try {
                 bindings = await this.store.load(botId);
@@ -774,7 +700,7 @@ export class ConversationService {
         if (message.chat?.type !== "PRIVATE" && message.chat?.type !== "GROUP") {
             return blocked("chat_not_allowed", "Only authorized conversations are enabled.");
         }
-        if (message.chat?.type === "GROUP" && this.groupsMode !== "simulated") {
+        if (message.chat?.type === "GROUP" && this.groupsMode !== "enabled") {
             return blocked("chat_not_allowed", "Only authorized private chats are enabled; Groups stay off.");
         }
         if (!botId) return blocked("bot_id_required", "A verified bot id is required.");
@@ -819,7 +745,7 @@ export class ConversationService {
             if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
             if (!route) return blocked("standard_unavailable", "No verified Standard session is available.");
             if (message.chat.type === "GROUP") {
-                const denial = await this.groupBlocker(botId, chatId, route.agentKey, route.projectId, route.hostSessionId);
+                const denial = await this.groupBlocker(botId, chatId);
                 if (denial) return blocked(denial.code, denial.detail);
                 if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
             }
@@ -838,18 +764,13 @@ export class ConversationService {
             return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
         }
         if (binding.chatType === "GROUP") {
-            if (this.groupsMode !== "simulated") {
-                return blocked("groups_disabled", "Group bindings stay disabled until real Group access is verified.");
+            if (this.groupsMode !== "enabled") {
+                return blocked("groups_disabled", "Groups are disabled for this runtime.");
             }
             if (message.chat.type !== "GROUP") {
                 return blocked("chat_type_mismatch", "The Group Binding cannot be used by a private chat.");
             }
-            if (!binding.group || !groupSourcesCleared(binding.permissions, binding.group.clearedKnowledgeBases)) {
-                return blocked(
-                    "group_source_not_cleared",
-                    "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
-                );
-            }
+            if (!binding.group) return blocked("group_disabled", "Group access is disabled.");
         } else if (message.chat.type !== "PRIVATE") {
             return blocked("chat_type_mismatch", "The private Binding cannot be used by a Group chat.");
         }
@@ -876,14 +797,8 @@ export class ConversationService {
             },
         );
         if (!isolation.ok) return blocked(isolation.blocker.code, isolation.blocker.detail);
-        if (
-            binding.chatType === "GROUP" &&
-            (!binding.group || !groupSourcesCleared(isolation.value.permissions, binding.group.clearedKnowledgeBases))
-        ) {
-            return blocked(
-                "group_source_not_cleared",
-                "The Agent's sources are no longer limited to sources cleared for the whole Group.",
-            );
+        if (binding.chatType === "GROUP" && !binding.group) {
+            return blocked("group_disabled", "Group access is disabled.");
         }
         if (!samePermissions(isolation.value.permissions, binding.permissions)) {
             return blocked(
@@ -1020,7 +935,7 @@ export class ConversationService {
         let contextFiles: StagedContextFile[] = [];
         if (options?.contextBuilder) {
             if (message.chat.type === "GROUP") {
-                const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
+                const denial = await this.groupBlocker(botId, chatId);
                 if (denial) return blocked(denial.code, denial.detail);
             }
             let built: Awaited<ReturnType<NonNullable<typeof options.contextBuilder>>>;
@@ -1086,7 +1001,7 @@ export class ConversationService {
             }
         }
         if (message.chat.type === "GROUP") {
-            const denial = await this.groupBlocker(botId, chatId, binding.agentKey, binding.projectId, hostSessionId);
+            const denial = await this.groupBlocker(botId, chatId);
             if (denial) return blocked(denial.code, denial.detail);
         }
         if (options?.isCurrent && !options.isCurrent()) return blocked("binding_changed", "The request was retired.");
@@ -1401,12 +1316,8 @@ export class ConversationService {
             }
             const noticeReply = input.itemKind === "notice";
             if (input.chatType === "GROUP" || binding?.chatType === "GROUP") {
-                if (!(await this.groupPolicy(botId, chatId))) {
+                if (!this.groupAllowed()) {
                     return { ok: false, blocker: blocker("group_disabled", "Group access is disabled.") };
-                }
-                if (!noticeReply && input.agentKey) {
-                    const denial = await this.groupBlocker(botId, chatId, input.agentKey, input.projectId, input.hostSessionId);
-                    if (denial) return { ok: false, blocker: denial };
                 }
             }
             const unboundCommandSnapshot =
@@ -1457,10 +1368,10 @@ export class ConversationService {
                         blocker: blocker("binding_changed", "The conversation Binding changed after generation."),
                     };
                 }
-                if (binding.chatType === "GROUP" && this.groupsMode !== "simulated") {
+                if (binding.chatType === "GROUP" && this.groupsMode !== "enabled") {
                     return {
                         ok: false,
-                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                        blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
                     };
                 }
                 return { ok: true };
@@ -1498,23 +1409,14 @@ export class ConversationService {
             );
             if (!isolation.ok) return { ok: false, blocker: isolation.blocker };
             if (binding.chatType === "GROUP") {
-                if (this.groupsMode !== "simulated") {
+                if (this.groupsMode !== "enabled") {
                     return {
                         ok: false,
-                        blocker: blocker("groups_disabled", "Group bindings stay disabled until real Group access is verified."),
+                        blocker: blocker("groups_disabled", "Groups are disabled for this runtime."),
                     };
                 }
-                if (
-                    !binding.group ||
-                    !groupSourcesCleared(isolation.value.permissions, binding.group.clearedKnowledgeBases)
-                ) {
-                    return {
-                        ok: false,
-                        blocker: blocker(
-                            "group_source_not_cleared",
-                            "The Agent's sources are not limited to sources explicitly cleared for the whole Group.",
-                        ),
-                    };
+                if (!binding.group) {
+                    return { ok: false, blocker: blocker("group_disabled", "Group access is disabled.") };
                 }
             }
             if (!samePermissions(isolation.value.permissions, binding.permissions)) {

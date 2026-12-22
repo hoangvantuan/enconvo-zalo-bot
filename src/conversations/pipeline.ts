@@ -82,7 +82,7 @@ export interface ConversationPipelineOptions {
     native?: Pick<EnconvoNativeApi, "KV" | "EncryptUtils">;
     dataDir?: string;
     media?: ZaloBotMediaOptions;
-    groupsMode?: "disabled" | "simulated";
+    groupsMode?: "disabled" | "enabled";
     getAuthorization: (botId: string) => Promise<AuthorizationSnapshot | null>;
     getToken: (botId: string) => Promise<string | null>;
     logger?: LogSink;
@@ -155,7 +155,7 @@ export class ConversationPipeline {
     private readonly sendFile?: ConversationPipelineOptions["sendFile"];
     private readonly getAuthorization: ConversationPipelineOptions["getAuthorization"];
     private readonly media: ConversationMedia | null;
-    private readonly groupsMode: "disabled" | "simulated";
+    private readonly groupsMode: "disabled" | "enabled";
     private readonly getToken: ConversationPipelineOptions["getToken"];
     private readonly logger: LogSink;
     private readonly onConversationOutcome?: (outcome: ConversationOutcome) => void;
@@ -178,7 +178,7 @@ export class ConversationPipeline {
         this.sendPhoto = options.sendPhoto;
         this.sendFile = options.sendFile;
         this.getAuthorization = options.getAuthorization;
-        this.groupsMode = options.groupsMode === "simulated" ? "simulated" : "disabled";
+        this.groupsMode = options.groupsMode === "disabled" ? "disabled" : "enabled";
         this.getToken = options.getToken;
         this.logger = options.logger ?? defaultLogger;
         this.onConversationOutcome = options.onConversationOutcome;
@@ -233,24 +233,14 @@ export class ConversationPipeline {
         if (!mediaDescriptor && typeof message.text !== "string") return "ignored";
         let binding = null;
         if (isGroup) {
-            if (this.groupsMode !== "simulated") {
+            if (this.groupsMode !== "enabled") {
                 this.log("warn", "group_message_rejected", { botId, code: "groups_disabled" });
                 return "ignored";
             }
-            if (!(await this.conversations.groupPolicy(botId, message.chat.id))) {
+            // Zalo delivers Group events only when someone mentions the bot or replies to it,
+            // and the payload has no mention field, so a delivered Group event is already addressed.
+            if (!this.conversations.groupAllowed()) {
                 this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
-                return "ignored";
-            }
-            const mentioned =
-                Array.isArray(message.mentions) &&
-                message.mentions.some((entry) => entry && entry.id === botId && entry.isBot === true);
-            const replied =
-                message.replyTo !== undefined &&
-                message.replyTo !== null &&
-                message.replyTo.fromId === botId &&
-                message.replyTo.isBot === true;
-            if (!mentioned && !replied) {
-                this.log("warn", "group_message_rejected", { botId, code: "not_addressed" });
                 return "ignored";
             }
         } else if (message.chat.id !== owner.chatId) {
@@ -1432,8 +1422,7 @@ export class ConversationPipeline {
         pending: StoredPendingQuestion | null,
     ): Promise<void> {
         if (row.chatType === "GROUP" && (outcome.status === "completed" || outcome.status === "question")) {
-            const denial = await this.conversations.groupBlocker(row.botId, row.chatId, outcome.agentKey,
-                outcome.projectId, outcome.hostSessionId, { phase: "result", outcome });
+            const denial = await this.conversations.groupBlocker(row.botId, row.chatId);
             if (denial && this.store.getInbox(row.seq)?.status === "running") {
                 if (pending) this.store.clearPendingQuestions(row.botId, row.chatId, this.now());
                 const binding = await this.conversations.getBinding(row.botId, row.chatId);
@@ -1641,7 +1630,7 @@ export class ConversationPipeline {
         if (row.isBot) return false;
         if (row.fromId !== row.ownerUserId) return false;
         if (row.chatType === "PRIVATE") return row.chatId === row.ownerChatId;
-        if (row.chatType === "GROUP") return this.groupsMode === "simulated";
+        if (row.chatType === "GROUP") return this.groupsMode === "enabled";
         return false;
     }
 
@@ -1650,7 +1639,7 @@ export class ConversationPipeline {
         if (!auth.owner || auth.owner.userId !== item.ownerUserId || auth.owner.chatId !== item.ownerChatId) {
             return false;
         }
-        if (item.chatType === "GROUP") return this.groupsMode === "simulated";
+        if (item.chatType === "GROUP") return this.groupsMode === "enabled";
         if (item.chatId !== item.ownerChatId) return false;
         return true;
     }
@@ -1688,10 +1677,7 @@ export class ConversationPipeline {
         }
         if (!recheck.ok) return { ok: false, code: recheck.blocker.code };
         if (item.chatType === "GROUP" && item.itemKind === "answer") {
-            const denial = await this.conversations.groupBlocker(item.botId, item.chatId, item.agentKey,
-                item.projectId, item.hostSessionId, {
-                    phase: "delivery", text: item.text, fileName: item.mediaFileName, sha256: item.mediaSha256,
-                });
+            const denial = await this.conversations.groupBlocker(item.botId, item.chatId);
             if (denial) return { ok: false, code: denial.code };
         }
         return { ok: true, token };
@@ -1833,7 +1819,7 @@ export class ConversationPipeline {
         }
         if (binding ? binding.chatType !== "GROUP" || binding.revision !== item.bindingRevision ||
             binding.generation !== item.bindingGeneration : item.projectId !== "" || item.bindingRevision !== 0) return;
-        if (!(await this.conversations.groupPolicy(item.botId, item.chatId))) return;
+        if (!this.conversations.groupAllowed()) return;
         try {
             await this.sendMessage({
                 botId: item.botId,

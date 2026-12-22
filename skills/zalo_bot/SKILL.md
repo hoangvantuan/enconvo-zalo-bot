@@ -8,7 +8,7 @@ metadata:
 
 # Zalo Bot
 
-The Zalo Bot plugin connects official Zalo Bot accounts to Enconvo Projects and Agents over loopback-only Local API routes. In `0.1.0`, private 1:1 chats over long polling are supported; group chats remain disabled, and HTTPS webhook mode requires the user's own external HTTPS tunnel forwarding only `zalo_bot/webhook`.
+The Zalo Bot plugin connects official Zalo Bot accounts to Enconvo Projects and Agents over loopback-only Local API routes. In `0.1.0`, private 1:1 chats over long polling are supported; group chats are owner-only (mention or reply to the bot) in any Group the bot belongs to, and HTTPS webhook mode requires the user's own external HTTPS tunnel forwarding only `zalo_bot/webhook`.
 
 ## Safety rules
 

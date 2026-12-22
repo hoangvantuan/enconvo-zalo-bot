@@ -39,27 +39,14 @@ Run only with a test bot and controlled owner account. This scenario is independ
 7. **Evidence record**
    - Store redacted evidence with timestamps, counts, hashes and pass/fail per item. Leave the result `blocked` if the host, network, provider limits, listener restoration, accounting balance or redaction checks cannot be completed.
 
-## #16 — Real-bot Group readiness gate
+## #16 — Real-bot Group smoke check
 
-Run separately from #15. If a real eligible bot or controlled Groups are unavailable, record **blocked** and keep Groups off without blocking the private-chat decision.
+The readiness gate is superseded by [ADR 0007](adr/0007-owner-only-groups-without-clearance.md): Groups are owner-only and no whole-Group source clearance applies. With a real bot in one test Group, check:
 
-1. **Eligibility and binding**
-   - Confirm the real bot identity, account type and eligibility for Group activity from the provider; keep `groupsMode` disabled for real traffic until every check below passes.
-   - Bind one controlled Group at a time to an explicit Project only after the operator confirms whole-Group-cleared knowledge sources; verify an uncleared/`all`/web source is refused before any Agent retrieval.
-2. **Owner addressing and rejection**
-   - In each of two controlled Groups, verify an owner structured mention and a reply to the bot invoke the Agent; verify owner passive traffic, other members, quoted text that imitates a mention/reply and unbound Groups are rejected before download or Agent calls.
-   - Confirm real Zalo payload fields for mentions, replies and media match the normalized contract; if any field cannot be verified, stop and report blocked rather than trusting free text.
-3. **Isolation and rebind**
-   - Use two Groups and the private chat, including two conversations sharing one Project and one Agent. Verify distinct host sessions, histories, questions and uploads across compaction and restart.
-   - Rebind one Group to another Project and verify the other Group and private conversation keep their Binding revision, generation and session. Verify stale replies, late completions and replays do not cross.
-4. **Restricted source and revocation**
-   - Simulate/verify a restricted payroll source: it must be blocked before retrieval when not cleared for the whole Group.
-   - Revoke access (source change or owner/Binding revocation) between generation and delivery, including Clarification prompts and per-item retries. Verify restricted data, names, links, extracts and files are withheld; only an authorized neutral review notice may appear; never reroute privately.
-   - Repeat for text, image and PDF outputs; confirm no sensitive metadata or public link reaches any chat.
-5. **Evidence and activation**
-   - Record redacted evidence per Group check, including listener/session/source checks and accounting. Activate real Group bindings only after all checks pass; do not activate production Groups as part of this test.
-   - Any failed isolation, restricted-data, metadata-leak or accounting check leaves Groups disabled.
+1. In a Group the bot was just added to, an owner mention gets a reply without any setup; an owner reply to a bot message also gets one reply.
+2. Passive owner messages (Zalo does not deliver them) and other members' mentions get no reply.
+3. Removing the bot from the Group stops replies there; private chat keeps working.
 
 ## What is already covered by isolated tests
 
-The automated suite uses fake Zalo and Enconvo boundaries for private text, clarifications, maintenance, media intake/safety/expiry, contextual image/PDF processing, multipart delivery/reconciliation, simulated Groups, whole-Group source policy, event accounting and redacted diagnostics. It does not prove real host encryption/staging/vision/OCR, real Zalo webhook payload fields or multipart limits, real Group eligibility or provider behavior.
+The automated suite uses fake Zalo and Enconvo boundaries for private text, clarifications, maintenance, media intake/safety/expiry, contextual image/PDF processing, multipart delivery/reconciliation, owner-only Groups (mention or reply), event accounting and redacted diagnostics. It does not prove real host encryption/staging/vision/OCR, real Zalo webhook payload fields or multipart limits, real Group eligibility or provider behavior.
