@@ -88,7 +88,7 @@ Polling refuses to start if the bot already has a Zalo webhook configured (`409 
 
 ### 4. Choose a session for the chat
 
-With an enabled Agent selected via `agent/set`, an unbound private chat uses a Standard session. In **Apply Zalo Bot Settings**, select the bot, enter the **Conversation ID** and choose **Set Project Binding** with a **Project ID**, or **Remove Project Binding** to return to Standard. Run the command to apply the change.
+With an enabled Agent selected via `agent/set`, an unbound private chat uses a Standard session. In **Apply Zalo Bot Settings**, select the bot, enter the **Conversation ID** and choose **Set Project Binding** with a **Project ID**, or **Remove Project Binding** to return to Standard. Run the command, or on Enconvo web click **Apply**, to apply the change.
 
 Each change starts a fresh session, even when returning to a previous Project. Existing histories remain in Enconvo. Pending requests, Clarifications and attachment context do not move with you. If a configured Project cannot be verified, processing stops rather than switching to Standard.
 

@@ -4,7 +4,7 @@ The plugin runs several verified Zalo bots in one Enconvo plugin process without
 
 ## Settings
 
-Open **Apply Zalo Bot Settings** in plugin settings, choose an action and run the command. Refresh the Bot dropdown after each change. It shows verified IDs and their enabled states, including the legacy bot. **List bots** prints the same list.
+Open **Apply Zalo Bot Settings** in plugin settings, choose an action and run the command. On Enconvo web, where a command cannot be run, save the settings and click **Apply** instead. **Apply** calls the private route `zalo_bot/apply_bot_settings`, which applies the saved settings; a field in its request body overrides the saved one. A failure shows its message as an error; success shows nothing. Refresh the Bot dropdown after each change. It shows verified IDs and their enabled states, including the legacy bot. **List bots** prints the same list.
 
 - **Add bot** ignores the selection and requires a token for a new identity. Pair its owner and choose polling or webhook separately. Adding a bot grants no Group access.
 - **Edit connection** requires a selection and a replacement token for that same ID. The command clears the password draft before verification. The existing credential is kept if verification fails.

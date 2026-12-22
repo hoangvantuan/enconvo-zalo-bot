@@ -57,7 +57,7 @@
     {
       "name": "bot_settings",
       "title": "Apply Zalo Bot Settings",
-      "description": "Choose an action in settings, then run this command. Refresh the bot list after applying changes.",
+      "description": "Choose an action in settings, then run this command or click Apply. Refresh the bot list after applying changes.",
       "commandType": "command",
       "mode": "no-view",
       "preferences": [
@@ -108,6 +108,14 @@
           "type": "password",
           "title": "New token (add or edit only)",
           "description": "Enter a new token here, never in chat. Add verifies a new bot and ignores the selection."
+        },
+        {
+          "name": "apply_settings",
+          "type": "button",
+          "title": "Apply",
+          "description": "Applies the saved Action and fields above. An error shows as a message; success shows nothing, so refresh the Bot list to see the change.",
+          "default": "",
+          "executeProxy": "zalo_bot/apply_bot_settings"
         }
       ]
     }
