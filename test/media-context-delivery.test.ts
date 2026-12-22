@@ -335,7 +335,7 @@ test("distinguishes same-name identical-byte PDF versions, asks which one, and a
             privateText("Use the second PDF and translate it into Vietnamese", OWNER_A, CHAT_A, "Owner", "m-ver-4"),
         );
         await waitFor(() => host.agentCalls().length === 3, "choice and translation processed once");
-        // Answering the version question also closes m-ver-3 as delivered (3), so the translation reply makes 4.
+        // Answering the version Clarification also closes m-ver-3 as delivered (3), so the translation reply makes 4.
         await waitFor(async () => (await statusFor(harness!)).conversation?.delivered === 4, "translation answer delivered");
         const thirdCall = host.agentCalls()[2]!;
         assert.match(String(thirdCall.params.message), /translate it into Vietnamese/i);
