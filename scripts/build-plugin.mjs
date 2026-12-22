@@ -56,7 +56,7 @@ export function taggedManifest(source, target) {
             title: `${cmd.title} (${target.label})`,
             description:
                 typeof cmd.description === "string"
-                    ? cmd.description.replaceAll("zalo_bot/", `${target.pluginId}/`)
+                    ? cmd.description.replaceAll(BASE_PLUGIN_ID + "/", target.pluginId + "/")
                     : cmd.description,
         }));
     }

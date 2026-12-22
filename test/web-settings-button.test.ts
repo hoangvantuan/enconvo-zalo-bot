@@ -73,6 +73,10 @@ test("the settings button answers non-OK with the readable message and never ech
     assert.equal(enconvo.preferences[SETTINGS_KEY]?.connection_token, undefined);
     await save({ bot_action: "disable" });
     assert.deepEqual(await click(), { ok: false, text: "Select a bot in settings first." });
+    for (const settings of [{}, { bot_action: "list" }]) {
+        await save(settings);
+        assert.deepEqual(await click(), { ok: false, text: "Choose an Action other than List bots, then click Apply." });
+    }
 });
 
 test("the settings button runs the saved Agent, Binding and enable actions like a desktop run", async (t) => {

@@ -1,6 +1,9 @@
 import { EnconvoResponse, NativeAPI, PreferenceManageUtils } from "@enconvo/api";
 import { PLUGIN_ID } from "./plugin/id.ts";
 
+/** Where Enconvo saves the `bot_settings` preferences. */
+export const BOT_SETTINGS_KEY = PLUGIN_ID + "|bot_settings";
+
 /** The `bot_settings` preferences that choose and carry an action. */
 export const BOT_SETTINGS_FIELDS = ["bot_action", "selected_bot", "connection_token", "agent_key", "conversation_id", "project_id"] as const;
 
@@ -19,7 +22,8 @@ export default async function main(request: Request): Promise<EnconvoResponse> {
  */
 export async function applyBotSettings(input: Record<string, any> | undefined): Promise<BotSettingsResult> {
     try {
-        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key } = input!;
+        if (!input) throw new Error("unreadable_request");
+        const { bot_action: action, selected_bot: botId, connection_token: token, conversation_id, project_id, agent_key } = input;
         if (!action || action === "list") {
             const response = await NativeAPI.localApi(PLUGIN_ID + "/bot_choices", {});
             const choices = await response.json();
@@ -75,7 +79,7 @@ export async function applyBotSettings(input: Record<string, any> | undefined): 
         }
         if ((action === "add" || action === "edit") && token) {
             await PreferenceManageUtils.removePreferenceKeys({
-                preferenceKey: PLUGIN_ID + "|bot_settings", keys: ["connection_token"],
+                preferenceKey: BOT_SETTINGS_KEY, keys: ["connection_token"],
             });
         }
         if (action === "edit" && !botId) return fail("Select a bot in settings first.");

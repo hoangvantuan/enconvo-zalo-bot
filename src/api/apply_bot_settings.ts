@@ -1,6 +1,5 @@
 import { CommandManageUtils } from "@enconvo/api";
-import { applyBotSettings, BOT_SETTINGS_FIELDS } from "../bot_settings.ts";
-import { PLUGIN_ID } from "../plugin/id.ts";
+import { applyBotSettings, BOT_SETTINGS_FIELDS, BOT_SETTINGS_KEY } from "../bot_settings.ts";
 
 /**
  * The Apply button of Bot settings. Enconvo web calls it with no form values,
@@ -12,10 +11,14 @@ export default async function main(request: Request): Promise<Response> {
     const body = await request.json().catch(() => ({}));
     let input: Record<string, unknown>;
     try {
-        const saved = await CommandManageUtils.loadCommandConfig({ commandKey: PLUGIN_ID + "|bot_settings", decrypt: true });
+        const saved = await CommandManageUtils.loadCommandConfig({ commandKey: BOT_SETTINGS_KEY, decrypt: true });
         input = Object.fromEntries(BOT_SETTINGS_FIELDS.map(field => [field, body?.[field] ?? saved[field]]));
     } catch {
         return text(false, "Could not read bot settings. Save them again, then apply.");
+    }
+    // Enconvo web shows nothing on success, so a list would be invisible there.
+    if (!input.bot_action || input.bot_action === "list") {
+        return text(false, "Choose an Action other than List bots, then click Apply.");
     }
     const result = await applyBotSettings(input);
     return text(result.ok, result.message);
