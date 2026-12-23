@@ -135,11 +135,24 @@ function defaultLogger(entry: LogEntry): void {
     process.stderr.write(`${JSON.stringify(entry)}\n`);
 }
 
-function detectCommand(text: string): "status" | "new" | null {
+function detectCommand(text: string): "status" | "new" | "name" | null {
     const trimmed = text.trim();
     if (trimmed === "/status") return "status";
     if (trimmed === "/new") return "new";
+    if (/^\/name(?:\s|$)/.test(trimmed)) return "name";
     return null;
+}
+
+const GROUP_LABEL_MAX_LENGTH = 50;
+const RESERVED_GROUP_LABELS = new Set(["owner", "unlabelled"]);
+
+/** Validates the label in `/name <label>`; null when it cannot be used. */
+function parseGroupLabel(text: string): string | null {
+    const label = text.trim().replace(/^\/name/, "").trim().replace(/\s+/g, " ").normalize("NFC");
+    if (label.length === 0 || label.length > GROUP_LABEL_MAX_LENGTH) return null;
+    if (/[\u0000-\u001f\u007f]/.test(label)) return null;
+    if (RESERVED_GROUP_LABELS.has(label.toLocaleLowerCase("und"))) return null;
+    return label;
 }
 
 function conversationAlias(botId: string, chatId: string): string {
@@ -243,6 +256,7 @@ export class ConversationPipeline {
                 this.log("warn", "group_message_rejected", { botId, code: "group_disabled" });
                 return "ignored";
             }
+            this.store.rememberGroup(botId, message.chat.id, this.now());
         } else if (message.chat.id !== owner.chatId) {
             return "ignored";
         }
@@ -616,6 +630,10 @@ export class ConversationPipeline {
             await this.processNewCommand(row);
             return;
         }
+        if (row.command === "name") {
+            await this.processNameCommand(row);
+            return;
+        }
         this.store.finishInbox(row.seq, "blocked", "unknown_command", this.now());
     }
 
@@ -632,7 +650,21 @@ export class ConversationPipeline {
               ? "busy"
               : "idle";
         const chunks = splitUnicodeText(`Conversation ${alias}: ${state}`, 2000);
-        const routing: ResultRouting = binding
+        const routing = this.commandRouting(row, binding);
+        const now = this.now();
+        try {
+            this.store.saveCommandReply(row.seq, routing, chunks, now);
+        } catch {
+            this.store.finishInbox(row.seq, "failed", "result_persist_failed", now);
+            this.log("warn", "command_reply_persist_failed", { botId: row.botId });
+            return;
+        }
+        this.log("info", "status_command_queued", { botId: row.botId });
+    }
+
+    private commandRouting(row: StoredInboundMessage, binding: ConversationBinding | null): ResultRouting {
+        const chatType = row.chatType === "GROUP" ? "GROUP" : "PRIVATE";
+        return binding
             ? {
                   botId: row.botId,
                   chatId: row.chatId,
@@ -644,6 +676,7 @@ export class ConversationPipeline {
                   bindingRevision: binding.revision,
                   bindingGeneration: binding.generation,
                   hostSessionId: binding.hostSessionId ?? "",
+                  chatType,
               }
             : {
                   botId: row.botId,
@@ -656,16 +689,46 @@ export class ConversationPipeline {
                   bindingRevision: 0,
                   bindingGeneration: 0,
                   hostSessionId: "",
+                  chatType,
               };
+    }
+
+    private async processNameCommand(row: StoredInboundMessage): Promise<void> {
         const now = this.now();
+        let reply: string;
+        let outcome = "group_labelled";
+        if (row.chatType !== "GROUP") {
+            reply = "Use /name <label> inside a Group to name that Group.";
+            outcome = "group_label_private_chat";
+        } else {
+            const label = parseGroupLabel(row.text ?? "");
+            if (!label) {
+                reply = `Use /name <label> with 1-${GROUP_LABEL_MAX_LENGTH} characters. "owner" and "unlabelled" are reserved.`;
+                outcome = "group_label_invalid";
+            } else {
+                this.store.rememberGroup(row.botId, row.chatId, now);
+                const result = this.store.setGroupLabel(row.botId, row.chatId, label, now);
+                if (result.ok) {
+                    reply = `This Group is now labelled "${label}". Enconvo can send messages here with zalo_bot/send.`;
+                } else {
+                    reply = `The label "${label}" is already used by another Group. Choose a different label.`;
+                    outcome = "group_label_taken";
+                }
+            }
+        }
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseCommandClaim(row.seq, this.now());
+            return;
+        }
         try {
-            this.store.saveCommandReply(row.seq, routing, chunks, now);
+            this.store.saveCommandReply(row.seq, this.commandRouting(row, binding), splitUnicodeText(reply, 2000), this.now());
         } catch {
-            this.store.finishInbox(row.seq, "failed", "result_persist_failed", now);
+            this.store.finishInbox(row.seq, "failed", "result_persist_failed", this.now());
             this.log("warn", "command_reply_persist_failed", { botId: row.botId });
             return;
         }
-        this.log("info", "status_command_queued", { botId: row.botId });
+        this.log("info", outcome, { botId: row.botId });
     }
 
     private async processNewCommand(row: StoredInboundMessage): Promise<void> {

@@ -3,7 +3,7 @@ name: zalo_bot
 description: Connect Enconvo Projects to Zalo through an explicitly paired bot owner.
 metadata:
   author: hoangvantuan
-  version: "0.1.1"
+  version: "0.2.1"
 ---
 
 # Zalo Bot
@@ -15,11 +15,12 @@ The Zalo Bot plugin connects official Zalo Bot accounts to Enconvo Projects and 
 - **Never ask the user to paste a raw bot token into chat** when a terminal command is available. Give them the `read -rs` command below so they enter the token directly without saving it to chat history or shell history.
 - **Never print, log, or echo** bot tokens, webhook secrets, or raw private message contents.
 - **Ask before disruptive or irreversible actions** such as `disconnect`, `binding/remove`, `media/purge`, `webhook/start` with `replaceExisting: true`, or `delivery/reconcile`.
-- **Keep operator routes private.** Only `zalo_bot/webhook` is designed to be exposed behind an external HTTPS reverse proxy or tunnel.
+- **Keep operator routes private.** Only `zalo_bot/webhook` is designed to be exposed behind an external HTTPS reverse proxy or tunnel. `zalo_bot/send` and `zalo_bot/conversations` are for local Enconvo sessions only.
+- **Send only what the user asked for.** Every `zalo_bot/send` reaches a real person or Group; never send to a Group the user did not name.
 
 ## Routes
 
-All calls go through Enconvo's Local API (`zalo_bot/operator`, `zalo_bot/confirm_owner`, `zalo_bot/compatibility`). When more than one verified bot is configured, include `botId` in every request.
+All calls go through Enconvo's Local API (`zalo_bot/operator`, `zalo_bot/confirm_owner`, `zalo_bot/compatibility`, `zalo_bot/conversations`, `zalo_bot/send`). When more than one verified bot is configured, include `botId` in every request.
 
 ### `zalo_bot/operator`
 
@@ -38,6 +39,54 @@ Send a JSON body with `action` (required) and optional `botId`:
 ### `zalo_bot/confirm_owner`
 
 Opens Enconvo's native confirmation dialog for the pending paired owner. Body: `{}` (or `{ "botId": "..." }`).
+
+## Proactive messages
+
+Any Enconvo session, Agent or scheduled task can send one message to Zalo with `zalo_bot/send`. No Binding is needed, and the message does not enter any bot session. There are two kinds of destination:
+
+- `owner`: the Bot owner's private chat.
+- A **Group label**: a Group where the owner has addressed the bot and then sent `/name <label>` (for example `/name Family`). Labels are unique per bot and case-insensitive. A new `/name` replaces the old label. A label already used by another Group is refused in the Group. `owner` and `unlabelled` are reserved.
+
+Raw chat IDs are never accepted or returned. Zalo has no mention field, so mentions are not supported: an `@name` in the text stays plain text.
+
+### `zalo_bot/conversations`
+
+Body: `{}` (or `{ "botId": "..." }`). Answers `{ "destinations": [...] }` with `{ "to": "owner", "type": "owner" }`, one `{ "to": "<label>", "type": "group", "label": "<label>" }` per labelled Group, and `{ "to": null, "type": "group", "label": "unlabelled" }` per Group without a label. An unlabelled Group cannot be chosen until the owner sends `/name <label>` in it.
+
+### `zalo_bot/send`
+
+Body fields:
+
+- `to` (required): `"owner"` or a Group label.
+- `text`: Markdown, sent with `parse_mode: markdown`. Text above 2000 characters is split into several messages.
+- `image`: absolute local path of a JPEG, PNG or WebP image, at most 10 MB.
+- `file`: absolute local path of a file type Zalo accepts (`.pdf`, `.doc(x)`, `.xls(x)`, `.ppt(x)`, `.odt`, `.ods`, `.odp`, `.rtf`, `.txt`, `.csv`, `.zip`, `.rar`, `.7z`, `.gz`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.mp3`, `.m4a`, `.aac`, `.wav`, `.mp4`, `.mov`), at most 50 MB.
+- `botId`: required when more than one bot is configured.
+
+Give `text`, `image` or `file`; `image` and `file` cannot be combined. Text is sent first, then the attachment.
+
+Answers:
+
+- `{ "sent": true, "id", "to", "parts" }`: Zalo confirmed every part.
+- `{ "sent": false, "pending": true, "id", "note" }`: Zalo did not confirm within about 15 seconds, or the bot is in a Maintenance pause (the message waits for resumption). Check later with `{ "id": "<id>" }` and no `to`.
+- `{ "sent": false, "note" }`: refused (unknown, unlabelled or ambiguous destination, bad attachment, missing `botId`). Nothing was sent.
+- `{ "sent": false, "id", "error", "partsSent" }`: Zalo failed. `group_unavailable` means Zalo refused the Group (410 or 422): the Group is forgotten and nothing is resent until the owner addresses the bot there again. Quota errors are reported as they come; every message counts against the bot's monthly Zalo quota.
+
+### Recipe: remind later
+
+To remind the owner at a set time, create a one-time scheduled task with `cron/jobs/create` that calls `zalo_bot/send`:
+
+```json
+{
+  "name": "Zalo reminder: call the bank",
+  "cron_expression": "2026-12-24T09:00",
+  "max_runs": 1,
+  "path": "zalo_bot/send",
+  "params": { "to": "owner", "text": "**Reminder:** call the bank" }
+}
+```
+
+Use a Group label in `to` to remind a Group. For a 5-field cron expression (for example `0 9 * * 1`), the reminder repeats; leave out `max_runs`.
 
 ## Guided first-time setup (private 1:1 over long polling)
 

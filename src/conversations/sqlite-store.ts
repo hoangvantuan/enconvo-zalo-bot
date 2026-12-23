@@ -36,6 +36,25 @@ export type OutboxStatus = "pending" | "sending" | "delivered" | "failed" | "unc
 
 export type OutboxItemKind = "answer" | "command" | "notice";
 
+export interface KnownGroup {
+    chatId: string;
+    label: string | null;
+}
+
+export type GroupLabelResult = { ok: true } | { ok: false; code: "label_taken" | "group_unknown" };
+
+export type ProactiveStatus = "pending" | "sent" | "failed";
+
+export interface ProactiveSendRecord {
+    id: string;
+    botId: string;
+    destination: string;
+    status: ProactiveStatus;
+    partsTotal: number;
+    partsSent: number;
+    errorCode: string | null;
+}
+
 export interface DeliveryItemView {
     messageId: string;
     chunkIndex: number;
@@ -215,6 +234,11 @@ export interface ReconcileResumeSummary {
     failed: number;
 }
 
+/** Case-insensitive comparison key for a Group label. */
+export function groupLabelKey(label: string): string {
+    return label.normalize("NFC").toLocaleLowerCase("und");
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS inbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -371,6 +395,26 @@ CREATE TABLE IF NOT EXISTS chat_media_context (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (bot_id, chat_id)
 );
+CREATE TABLE IF NOT EXISTS known_groups (
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    label TEXT,
+    label_key TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, chat_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS known_groups_label ON known_groups(bot_id, label_key) WHERE label_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS proactive_sends (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    status TEXT NOT NULL,
+    parts_total INTEGER NOT NULL,
+    parts_sent INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 `;
 
 export class SqliteConversationStore {
@@ -397,7 +441,18 @@ export class SqliteConversationStore {
             void 0;
         }
         db.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;");
+        const hadKnownGroups =
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'known_groups'").get() !== undefined;
+        const hadInbox = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox'").get() !== undefined;
         db.exec(SCHEMA);
+        if (!hadKnownGroups && hadInbox) {
+            // Groups the owner addressed before Known Groups were recorded become known once.
+            db.prepare(
+                `INSERT OR IGNORE INTO known_groups (bot_id, chat_id, label, label_key, updated_at)
+                 SELECT bot_id, chat_id, NULL, NULL, MAX(created_at) FROM inbox
+                 WHERE chat_type = 'GROUP' GROUP BY bot_id, chat_id`,
+            ).run();
+        }
         const inboxColumns = db.prepare("PRAGMA table_info(inbox)").all() as Array<{ name: string }>;
         if (!inboxColumns.some((column) => column.name === "command")) {
             db.exec("ALTER TABLE inbox ADD COLUMN command TEXT");
@@ -1460,6 +1515,99 @@ export class SqliteConversationStore {
         return Boolean(row?.paused_reason);
     }
 
+    /** Records that the owner addressed the bot in this Group; keeps an existing label. */
+    rememberGroup(botId: string, chatId: string, now: number): void {
+        this.db
+            .prepare(
+                `INSERT INTO known_groups (bot_id, chat_id, label, label_key, updated_at) VALUES (?, ?, NULL, NULL, ?)
+                 ON CONFLICT(bot_id, chat_id) DO UPDATE SET updated_at = excluded.updated_at`,
+            )
+            .run(botId, chatId, now);
+    }
+
+    /** Sets a Known Group's label; labels are unique per bot, compared case-insensitively. */
+    setGroupLabel(botId: string, chatId: string, label: string, now: number): GroupLabelResult {
+        const key = groupLabelKey(label);
+        return this.transaction(() => {
+            const taken = this.db
+                .prepare("SELECT chat_id FROM known_groups WHERE bot_id = ? AND label_key = ?")
+                .get(botId, key) as { chat_id: string } | undefined;
+            if (taken && taken.chat_id !== chatId) return { ok: false, code: "label_taken" } as const;
+            const result = this.db
+                .prepare("UPDATE known_groups SET label = ?, label_key = ?, updated_at = ? WHERE bot_id = ? AND chat_id = ?")
+                .run(label, key, now, botId, chatId);
+            return Number(result.changes) > 0 ? ({ ok: true } as const) : ({ ok: false, code: "group_unknown" } as const);
+        });
+    }
+
+    listKnownGroups(botId: string): KnownGroup[] {
+        const rows = this.db
+            .prepare(
+                "SELECT chat_id, label FROM known_groups WHERE bot_id = ? ORDER BY label_key IS NULL, label_key, updated_at",
+            )
+            .all(botId) as Array<{ chat_id: string; label: string | null }>;
+        return rows.map((row) => ({ chatId: row.chat_id, label: row.label }));
+    }
+
+    findGroupByLabel(botId: string, label: string): KnownGroup | null {
+        const row = this.db
+            .prepare("SELECT chat_id, label FROM known_groups WHERE bot_id = ? AND label_key = ?")
+            .get(botId, groupLabelKey(label)) as { chat_id: string; label: string | null } | undefined;
+        return row ? { chatId: row.chat_id, label: row.label } : null;
+    }
+
+    /** Forgets a Known Group and its label after Zalo refused it. */
+    forgetGroup(botId: string, chatId: string): void {
+        this.db.prepare("DELETE FROM known_groups WHERE bot_id = ? AND chat_id = ?").run(botId, chatId);
+    }
+
+    createProactiveSend(record: Omit<ProactiveSendRecord, "status" | "partsSent" | "errorCode">, now: number): void {
+        this.db
+            .prepare(
+                `INSERT INTO proactive_sends (id, bot_id, destination, status, parts_total, parts_sent, error_code, created_at, updated_at)
+                 VALUES (?, ?, ?, 'pending', ?, 0, NULL, ?, ?)`,
+            )
+            .run(record.id, record.botId, record.destination, record.partsTotal, now, now);
+    }
+
+    updateProactiveSend(
+        id: string,
+        update: { status: ProactiveStatus; partsSent: number; errorCode?: string | null },
+        now: number,
+    ): void {
+        this.db
+            .prepare("UPDATE proactive_sends SET status = ?, parts_sent = ?, error_code = ?, updated_at = ? WHERE id = ?")
+            .run(update.status, update.partsSent, update.errorCode ?? null, now, id);
+    }
+
+    getProactiveSend(botId: string, id: string): ProactiveSendRecord | null {
+        const row = this.db
+            .prepare(
+                "SELECT id, bot_id, destination, status, parts_total, parts_sent, error_code FROM proactive_sends WHERE bot_id = ? AND id = ?",
+            )
+            .get(botId, id) as
+            | {
+                  id: string;
+                  bot_id: string;
+                  destination: string;
+                  status: ProactiveStatus;
+                  parts_total: number | bigint;
+                  parts_sent: number | bigint;
+                  error_code: string | null;
+              }
+            | undefined;
+        if (!row) return null;
+        return {
+            id: row.id,
+            botId: row.bot_id,
+            destination: row.destination,
+            status: row.status,
+            partsTotal: Number(row.parts_total),
+            partsSent: Number(row.parts_sent),
+            errorCode: row.error_code,
+        };
+    }
+
     isMaintenance(botId: string): boolean {
         if (!this.exists() || !botId) return false;
         const row = this.db
@@ -1576,6 +1724,10 @@ export class SqliteConversationStore {
                              AND outbox.status = 'uncertain'
                        )`,
                 )
+                .run(now);
+            // Proactive message bodies live only in memory, so a send cut off by a restart cannot continue.
+            this.db
+                .prepare("UPDATE proactive_sends SET status = 'failed', error_code = 'interrupted', updated_at = ? WHERE status = 'pending'")
                 .run(now);
         });
     }

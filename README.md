@@ -11,6 +11,7 @@ Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://
 | Markdown formatting | Ready | Sends `parse_mode: "markdown"` with automatic plain-text fallback |
 | Multiple isolated bots | Ready | Separate encrypted token slots, state, leases, and owner pairing per `botId` |
 | Private chat commands | Ready | `/status` (read-only) and `/new` (fresh session) |
+| Proactive messages | Tested against local doubles; live check pending | Any Enconvo session sends text, an image or a file to the owner or a labelled Group with `zalo_bot/send` ([ADR 0008](docs/adr/0008-proactive-messages.md)) |
 | HTTPS webhook intake | Beta / unverified live | Implemented and tested against local doubles; public HTTPS ingress not yet tested live |
 | Group chats | Owner-only: mention or reply to the bot in any Group it belongs to | See [ADR 0007](docs/adr/0007-owner-only-groups-without-clearance.md) |
 | Native setup UI wizard | Not yet built | Initial setup runs via Enconvo's Local API or with an Enconvo Agent using the bundled skill; bot settings can be applied with the **Apply** button, including from Enconvo web |
@@ -117,6 +118,7 @@ Send a message to your bot on Zalo, or run `/status` to verify the active connec
 
 - **`/status`** — Returns a safe, read-only status summary without invoking the Agent.
 - **`/new`** — Starts a fresh Enconvo host session for the same Project and Agent, holds older queued work, and expires prior media context for that session. Existing host history and Memory are not deleted.
+- **`/name <label>`** (in a Group) — Labels that Group so Enconvo can send Proactive messages to it with `zalo_bot/send`. Labels are unique per bot and case-insensitive; see the bundled skill for `zalo_bot/send` and `zalo_bot/conversations`.
 - **Attachments** — Supports `PNG`, `JPEG`, and `WebP` (up to **10 MB** / **25 MP**) and `PDF` (up to **50 MB** / **100 pages**). Captions sent with an attachment are processed together in one turn. Transient Zalo upload readiness responses (such as `HTTP 202`) are retried automatically. Default media retention is **7 days** (configurable via `retention/set` or cleared with `media/purge`).
 - **Replies & formatting** — Outgoing replies are persisted before sending, split into ordered Unicode-safe chunks of up to **2,000 characters**, and sent with `parse_mode: "markdown"`. If Zalo rejects the formatting, the chunk automatically falls back to plain text.
 

@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Proactive messages: the public routes `zalo_bot/send` and `zalo_bot/conversations` let any Enconvo session, Agent or scheduled task send Markdown text, an image or a file to the Bot owner or to a labelled Known Group, without a Binding (ADR 0008, #39).
+- `/name <label>` in a Group sets that Group's label for Proactive messages.
+
+### Fixed
+
+- `/status` in a Group now replies in that Group instead of being withheld as `owner_changed`.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed

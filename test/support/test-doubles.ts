@@ -45,6 +45,8 @@ export type FakeSendMessageOutcome = {
     httpStatus?: number;
     ok?: boolean;
     error?: string;
+    /** Zalo `error_code` sent with `ok: false`. */
+    errorCode?: number;
     result?: unknown;
 };
 
@@ -269,7 +271,7 @@ export class FakeMultiZalo {
                     return;
                 }
                 if (outcome?.ok === false) {
-                    send({ ok: false, error: outcome.error ?? "rejected" });
+                    send({ ok: false, error: outcome.error ?? "rejected", ...(outcome.errorCode ? { error_code: outcome.errorCode } : {}) });
                     return;
                 }
                 send({
@@ -302,7 +304,7 @@ export class FakeMultiZalo {
                     return;
                 }
                 if (outcome?.ok === false) {
-                    send({ ok: false, error: outcome.error ?? "rejected" });
+                    send({ ok: false, error: outcome.error ?? "rejected", ...(outcome.errorCode ? { error_code: outcome.errorCode } : {}) });
                     return;
                 }
                 send({
@@ -471,6 +473,8 @@ export async function startMultiHarness(options: {
     timeZone?: string;
     groupsMode?: "disabled" | "enabled";
     media?: ZaloBotMediaOptions;
+    proactiveWaitMs?: number;
+    proactiveMaintenancePollMs?: number;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -489,6 +493,8 @@ export async function startMultiHarness(options: {
         timeZone: options.timeZone,
         groupsMode: options.groupsMode,
         media: options.media,
+        proactiveWaitMs: options.proactiveWaitMs,
+        proactiveMaintenancePollMs: options.proactiveMaintenancePollMs ?? 10,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
         logger: (entry) => logs.push(entry),
         onAuthorizedMessage: async (message, context) => {
