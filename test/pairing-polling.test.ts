@@ -261,6 +261,8 @@ async function startHarness(options: { dataDir?: string; fake?: FakeZalo; enconv
             await server.close();
             await app.close();
             if (!options.fake) await fake.close();
+            // A dataDir passed in is shared across restarts; its test removes it.
+            if (!options.dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
         },
     };
 }
@@ -646,6 +648,7 @@ test("owner and protected token survive restart, poll errors are redacted, and d
         if (second) await second.stop();
         await first.stop().catch(() => {});
         await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
 
@@ -690,6 +693,7 @@ test("host startup lifecycle restores polling after restart and refuses webhook 
         if (second) await second.stop();
         await first.stop().catch(() => {});
         await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
 
@@ -724,5 +728,6 @@ test("a second listener for the same bot is refused until the first stops", asyn
         if (second) await second.stop();
         await first.stop();
         await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
