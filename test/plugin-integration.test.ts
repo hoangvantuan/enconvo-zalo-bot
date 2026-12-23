@@ -485,10 +485,12 @@ test("plugin pairing uses a single private code, explicit Enconvo confirmation a
         assert.equal(harness.agentCalls.length, 0);
 
         enconvo.alertAction = "cancel";
+        // The fake dialog answers "cancel" at once, as headless Enconvo does with no browser tab (#41).
         const cancelled = await harness.confirmOwner();
-        assert.equal(cancelled.status, 200);
+        assert.equal(cancelled.status, 409);
         assert.equal(cancelled.body.confirmed, false);
-        assert.equal(cancelled.body.action, "cancel");
+        assert.equal(cancelled.body.action, "none");
+        assert.equal(cancelled.body.error, "confirmation_unavailable");
         assert.equal((await harness.call({ action: "status" })).body.owner, null);
         assert.equal(enconvo.alertCalls.length, 1);
         assert.equal(enconvo.alertCalls[0]!.message.includes("Anh Tuấn"), true);

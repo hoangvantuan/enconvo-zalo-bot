@@ -182,9 +182,11 @@ test("installed SDK route context runs built route bundles in a local API worker
             leaksCode: false,
         });
 
-        assert.equal(phase1.cancelConfirm.status, 200);
+        // The fake dialog answers "cancel" at once, as headless Enconvo does with no browser tab (#41).
+        assert.equal(phase1.cancelConfirm.status, 409);
         assert.equal(phase1.cancelConfirm.confirmed, false);
-        assert.equal(phase1.cancelConfirm.action, "cancel");
+        assert.equal(phase1.cancelConfirm.action, "none");
+        assert.equal(phase1.cancelConfirm.error, "confirmation_unavailable");
         assert.equal(phase1.cancelConfirm.owner, null);
         assert.equal(phase1.cancelConfirm.alertCount, 1);
         assert.equal(phase1.cancelConfirm.alertHasIdentity, true);

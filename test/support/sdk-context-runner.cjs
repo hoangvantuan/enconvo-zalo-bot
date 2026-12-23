@@ -422,6 +422,7 @@ async function runWorkerFlow(sdkPath, kvFile, result) {
             status: cancelled.status,
             confirmed: cancelled.body && cancelled.body.confirmed,
             action: cancelled.body && cancelled.body.action,
+            error: cancelled.body && cancelled.body.error,
             owner: afterCancel.body && afterCancel.body.owner,
             alertCount: native.state.alerts.length,
             alertHasIdentity: !!firstAlert && firstAlert.message.includes(OWNER_NAME) && firstAlert.message.includes(OWNER_ID),

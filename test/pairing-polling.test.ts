@@ -533,9 +533,18 @@ test("native Enconvo adapters keep token and state protected and confirm identit
         await waitFor(async () => (await h.api("/operator/status")).body.pendingOwner !== null, "pending candidate for alert");
 
         h.enconvo.alertAction = "cancel";
-        const cancelled = await confirmPendingOwnerInEnconvo(h.app, h.enconvo.Alert);
+        // The owner reads the dialog for 5 s, then presses Hủy.
+        let clock = 0;
+        const slowAlert = {
+            show: async (params: Parameters<typeof h.enconvo.Alert.show>[0]) => {
+                clock += 5000;
+                return h.enconvo.Alert.show(params);
+            },
+        };
+        const cancelled = await confirmPendingOwnerInEnconvo(h.app, slowAlert, { now: () => clock });
         assert.equal(cancelled.confirmed, false);
         assert.equal(cancelled.action, "cancel");
+        assert.equal(cancelled.error, undefined);
         assert.equal((await h.api("/operator/status")).body.owner, null);
         assert.equal(h.enconvo.alertCalls.length, 1);
         assert.equal(h.enconvo.alertCalls[0]!.message.includes("Anh Tuấn"), true);
@@ -543,12 +552,20 @@ test("native Enconvo adapters keep token and state protected and confirm identit
         assert.equal(h.enconvo.alertCalls[0]!.message.includes(code), false);
         assert.equal(h.enconvo.alertCalls[0]!.message.includes(TOKEN), false);
 
+        // Headless Enconvo with no browser tab answers "cancel" at once: the dialog was never shown.
+        const unavailable = await confirmPendingOwnerInEnconvo(h.app, h.enconvo.Alert, { now: () => clock });
+        assert.equal(unavailable.confirmed, false);
+        assert.equal(unavailable.action, "none");
+        assert.equal(unavailable.error, "confirmation_unavailable");
+        assert.equal((await h.api("/operator/status")).body.owner, null);
+        assert.equal((await h.api("/operator/status")).body.pendingOwner?.userId, OWNER_ID);
+
         h.enconvo.alertAction = "confirm";
         const confirmed = await confirmPendingOwnerInEnconvo(h.app, h.enconvo.Alert);
         assert.equal(confirmed.confirmed, true);
         assert.equal(confirmed.action, "confirm");
         assert.equal(confirmed.status?.owner?.userId, OWNER_ID);
-        assert.equal(h.enconvo.alertCalls.length, 2);
+        assert.equal(h.enconvo.alertCalls.length, 3);
 
         const rawState = h.enconvo.kv["zalo_bot:state"];
         assert.equal(typeof rawState, "string");
