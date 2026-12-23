@@ -29,7 +29,7 @@ Send a JSON body with `action` (required) and optional `botId`:
 - **Status & disconnect:** `status`, `disconnect`
 - **Token:** `token` (`{ token }`) — verifies with `getMe` and stores encrypted with a sealed guard.
 - **Polling:** `polling/start`, `polling/restore`, `polling/stop`
-- **Webhook:** `webhook/start` (`{ url, replaceExisting? }`), `webhook/stop`
+- **Webhook:** `webhook/start` (`{ url, replaceExisting? }`), `webhook/stop`, `webhook/test` (asks Zalo to call the webhook now; answers `ok`, `outcome` such as `webhook.ok` or `webhook.http.403`, and `hint`; the webhook stays set). `webhook/start` already checks the URL once, through Zalo's `setWebhook` verification.
 - **Pairing:** `pairing/start`, `pairing/confirm` (`{ candidateId, userId }`), `pairing/reject` (`{ candidateId }`)
 - **Bindings:** `binding/set` (`{ chatId, projectId, agentKey, workspaceId? }`), `binding/get` (`{ chatId }`), `binding/list`, `binding/remove` (`{ chatId }`)
 - **Delivery:** `delivery/list` (redacted per-chunk state), `delivery/reconcile` (`{ messageId, chunkIndex, outcome: "delivered" | "not_delivered", receiptId? }`)
@@ -114,6 +114,7 @@ The task calls `zalo_bot/send` directly, with no Agent turn; checked on a real b
 ## Troubleshooting
 
 
+- **Webhook mode stopped receiving messages:** Call `webhook/test` and explain its `outcome` and `hint` (for example the tunnel is down, or a WAF/CDN answers 403).
 - **No reply after pairing:** Call `status` and `binding/list` to confirm `polling.running` is true, `owner` is set, a binding exists, and `maintenance` is not paused.
 - **Stuck or uncertain delivery:** Call `delivery/list`. Never auto-reconcile as `not_delivered` without confirming with the user whether the message already appeared in Zalo (to avoid duplicate sends).
 - **Attachment rejected:** Only PNG, JPEG, WebP (<= 10 MB, <= 25 MP) and PDF (<= 50 MB, <= 100 pages) are supported.

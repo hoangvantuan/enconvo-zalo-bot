@@ -393,6 +393,48 @@ test("webhook activation fails closed when Zalo verification is not confirmed", 
     }
 });
 
+test("webhook/test asks Zalo to call the webhook now and reports the outcome without dropping the webhook", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.WebhookA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-webhook-test-"));
+    let harness: MultiHarness | null = null;
+    try {
+        harness = await startMultiHarness({ fake, enconvo, host: hostWithProjects(), dataDir });
+        assert.equal((await harness.call({ action: "token", token: TOKEN_A })).status, 200);
+        const before = await harness.call({ action: "webhook/test" });
+        assert.equal(before.status, 409);
+        assert.equal(before.body.error, "webhook_not_configured");
+        assert.equal(fake.callsFor("testWebhook").length, 0);
+
+        assert.equal((await harness.call({ action: "webhook/start", url: HOOK })).status, 200);
+        const healthy = await harness.call({ action: "webhook/test" });
+        assert.equal(healthy.status, 200);
+        assert.equal(healthy.body.ok, true);
+        assert.equal(healthy.body.outcome, "webhook.ok");
+        assert.equal(healthy.body.status.webhook.verificationOutcome, "webhook.ok");
+
+        fake.testWebhookOk = false;
+        const refused = await harness.call({ action: "webhook/test" });
+        assert.equal(refused.status, 200);
+        assert.equal(refused.body.ok, false);
+        assert.equal(refused.body.outcome, "webhook.http.403");
+        assert.match(refused.body.hint, /403/);
+        assert.equal(refused.body.status.webhook.verificationOutcome, "webhook.http.403");
+        assert.equal(refused.body.status.webhook.configured, true);
+        assert.ok(fake.bots.get(TOKEN_A)!.webhookUrl.startsWith(HOOK), "webhook still registered at Zalo");
+        assert.equal(fake.callsFor("deleteWebhook").length, 0);
+        const exposed = JSON.stringify([healthy.body, refused.body, harness.logs]);
+        assert.equal(exposed.includes(TOKEN_A), false);
+        assert.equal(exposed.includes(fake.bots.get(TOKEN_A)!.webhookSecret), false);
+    } finally {
+        if (harness) await harness.stop().catch(() => {});
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
 test("webhook conflicts refuse replacement and mode switches keep one consumer per bot", async () => {
     const fake = new FakeMultiZalo();
     fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.WebhookA" });

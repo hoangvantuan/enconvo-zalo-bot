@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Proactive messages: the public routes `zalo_bot/send` and `zalo_bot/conversations` let any Enconvo session, Agent or scheduled task send Markdown text, an image or a file to the Bot owner or to a labelled Known Group, without a Binding (ADR 0008, #39).
 - `/name <label>` in a Group sets that Group's label for Proactive messages.
+- Operator action `webhook/test` asks Zalo to call the webhook now and reports its `outcome` and `hint`, for webhook troubleshooting (#43).
 - Zalo shows "typing" in the private chat or Group while the Agent answers (`sendChatAction`, repeated every 4 s). A refused status is logged once and never blocks the answer (#42).
 
 ### Fixed
