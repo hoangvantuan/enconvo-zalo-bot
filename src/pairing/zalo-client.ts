@@ -98,6 +98,14 @@ export class ZaloBotApi {
         };
     }
 
+    /** Asks Zalo to call the current webhook URL now; answers its verification result. */
+    async testWebhook(token: string): Promise<WebhookVerification> {
+        const result = await this.call(token, "testWebhook", {}, undefined, this.requestTimeoutMs);
+        const verification = parseVerification(result);
+        if (!verification) throw new ZaloApiError("invalid_response", "testWebhook did not return a verification result");
+        return verification;
+    }
+
     async deleteWebhook(token: string): Promise<WebhookInfo> {
         const result = await this.call(token, "deleteWebhook", {}, undefined, this.requestTimeoutMs);
         if (!isRecord(result)) return { url: "", updatedAt: null };

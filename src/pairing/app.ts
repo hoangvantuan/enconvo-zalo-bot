@@ -395,6 +395,35 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         });
     }
 
+    /** Asks Zalo to call the configured webhook now and records the outcome; the webhook stays set either way. */
+    async function testWebhook(): Promise<Response> {
+        return serialize(async () => {
+            if (!state.webhook) return json(409, { error: "webhook_not_configured", status: await status() });
+            const token = await settings.getToken().catch(() => null);
+            if (!token) return json(409, { error: "token_missing", status: await status() });
+            let verification;
+            try {
+                verification = await zalo.testWebhook(token);
+            } catch (error) {
+                const detail = error instanceof ZaloApiError ? error.safeDetail : "webhook test failed";
+                log("warn", "webhook_test_failed", { reason: error instanceof ZaloApiError ? error.code : "unknown" });
+                return json(502, { error: "webhook_test_failed", detail: redactDetail(detail, token), status: await status() });
+            }
+            const outcome = verification.outcome || null;
+            const configuredUrl = state.webhook.url;
+            await persistDraft((draft) => {
+                if (draft.webhook && draft.webhook.url === configuredUrl) draft.webhook.verificationOutcome = outcome;
+            }).catch(() => log("warn", "webhook_state_save_failed"));
+            log(verification.ok ? "info" : "warn", "webhook_tested", { reason: outcome ?? "unknown" });
+            return json(200, {
+                ok: verification.ok,
+                outcome,
+                hint: redactDetail(verification.hint, token),
+                status: await status(),
+            });
+        });
+    }
+
     async function stopWebhook(): Promise<Response> {
         return serialize(async () => {
             const previous = structuredClone(state);
@@ -691,6 +720,9 @@ export async function createZaloBotApp(options: ZaloBotAppOptions): Promise<Zalo
         }
         if (request.method === "POST" && pathname === "/operator/webhook/stop") {
             return stopWebhook();
+        }
+        if (request.method === "POST" && pathname === "/operator/webhook/test") {
+            return testWebhook();
         }
         if (request.method === "POST" && pathname === "/operator/disconnect") {
             await polling.stop();

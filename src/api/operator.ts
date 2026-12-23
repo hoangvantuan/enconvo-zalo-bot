@@ -16,6 +16,7 @@ interface OperatorParams {
         | "polling/stop"
         | "webhook/start"
         | "webhook/stop"
+        | "webhook/test"
         | "pairing/start"
         | "pairing/confirm"
         | "pairing/reject"
@@ -109,6 +110,7 @@ const ACTION_ROUTES: Record<OperatorParams["action"], ActionRoute> = {
     "polling/stop": { method: "POST", path: "/operator/polling/stop" },
     "webhook/start": { method: "POST", path: "/operator/webhook/start", bodyKeys: ["url", "replaceExisting"] },
     "webhook/stop": { method: "POST", path: "/operator/webhook/stop" },
+    "webhook/test": { method: "POST", path: "/operator/webhook/test" },
     "pairing/start": { method: "POST", path: "/operator/pairing/start" },
     "pairing/confirm": { method: "POST", path: "/operator/pairing/confirm", bodyKeys: ["candidateId", "userId"] },
     "pairing/reject": { method: "POST", path: "/operator/pairing/reject", bodyKeys: ["candidateId"] },

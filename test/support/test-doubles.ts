@@ -75,6 +75,8 @@ export class FakeMultiZalo {
     updates = new Map<string, any[]>();
     getUpdatesErrors = new Map<string, string>();
     sendMessageBehavior: FakeSendMessageBehavior | null = null;
+    /** When false, testWebhook reports that the endpoint refused Zalo's request with 403. */
+    testWebhookOk = true;
     /** When false, sendChatAction answers `{ok: false}` like a Zalo refusal. */
     chatActionOk = true;
     sendMediaBehavior: FakeSendMediaBehavior | null = null;
@@ -203,7 +205,14 @@ export class FakeMultiZalo {
             if (method === "testWebhook") {
                 send({
                     ok: true,
-                    result: { ok: true, url: bot.webhookUrl ?? "", outcome: "webhook.ok", hint: "Your endpoint responded successfully." },
+                    result: this.testWebhookOk
+                        ? { ok: true, url: bot.webhookUrl ?? "", outcome: "webhook.ok", hint: "Your endpoint responded successfully." }
+                        : {
+                              ok: false,
+                              url: bot.webhookUrl ?? "",
+                              outcome: "webhook.http.403",
+                              hint: "Your server or CDN rejected the request with 403. Check WAF / Cloudflare rules.",
+                          },
                 });
                 return;
             }
