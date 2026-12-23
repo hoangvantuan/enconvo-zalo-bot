@@ -80,6 +80,10 @@ export interface ConversationPipelineOptions {
     }) => Promise<unknown>;
     sendPhoto?: (input: OutboundMediaSendInput) => Promise<unknown>;
     sendFile?: (input: OutboundMediaSendInput) => Promise<unknown>;
+    /** Shows "typing" in the chat while an Agent turn runs; optional, and its failures never affect the turn. */
+    sendChatAction?: (input: { botId: string; token: string; chatId: string; action: "typing" }) => Promise<unknown>;
+    /** How often the typing status is repeated during an Agent turn; 4 s by default. */
+    typingIntervalMs?: number;
     native?: Pick<EnconvoNativeApi, "KV" | "EncryptUtils">;
     dataDir?: string;
     media?: ZaloBotMediaOptions;
@@ -178,6 +182,8 @@ export class ConversationPipeline {
     private readonly sendMessage: ConversationPipelineOptions["sendMessage"];
     private readonly sendPhoto?: ConversationPipelineOptions["sendPhoto"];
     private readonly sendFile?: ConversationPipelineOptions["sendFile"];
+    private readonly sendChatAction?: ConversationPipelineOptions["sendChatAction"];
+    private readonly typingIntervalMs: number;
     private readonly getAuthorization: ConversationPipelineOptions["getAuthorization"];
     private readonly media: ConversationMedia | null;
     private readonly groupsMode: "disabled" | "enabled";
@@ -202,6 +208,8 @@ export class ConversationPipeline {
         this.sendMessage = options.sendMessage;
         this.sendPhoto = options.sendPhoto;
         this.sendFile = options.sendFile;
+        this.sendChatAction = options.sendChatAction;
+        this.typingIntervalMs = Math.max(1, options.typingIntervalMs ?? 4000);
         this.getAuthorization = options.getAuthorization;
         this.groupsMode = options.groupsMode === "disabled" ? "disabled" : "enabled";
         this.getToken = options.getToken;
@@ -1041,7 +1049,7 @@ export class ConversationPipeline {
                 const media = this.media;
                 const attachmentsForTurn = selectedAttachments;
                 const baseText = effectiveText;
-                outcome = await this.conversations.handleMessage(message, context, {
+                outcome = await this.withTyping(row.botId, row.chatId, () => this.conversations.handleMessage(message, context, {
                     isCurrent,
                     contextBuilder: async ({ binding, sessionId }) => {
                         const built = await media.buildTurnContext({
@@ -1058,9 +1066,11 @@ export class ConversationPipeline {
                             contextFiles: built.contextFiles,
                         };
                     },
-                });
+                }));
             } else {
-                outcome = await this.conversations.handleMessage(message, context, { isCurrent });
+                outcome = await this.withTyping(row.botId, row.chatId, () =>
+                    this.conversations.handleMessage(message, context, { isCurrent }),
+                );
             }
         } catch {
             outcome = {
@@ -1226,13 +1236,45 @@ export class ConversationPipeline {
         this.persistReply(row, routing, text, now);
     }
 
+    /**
+     * Runs an Agent turn while showing "typing" in the chat, repeated every
+     * `typingIntervalMs` until the turn settles. A refused or failed status is
+     * logged once by code and not retried in that turn; it never affects the turn.
+     */
+    private async withTyping<T>(botId: string, chatId: string, work: () => Promise<T>): Promise<T> {
+        const sendChatAction = this.sendChatAction;
+        if (!sendChatAction) return work();
+        let active = true;
+        let timer: NodeJS.Timeout | null = null;
+        const tick = async (): Promise<void> => {
+            if (!active) return;
+            try {
+                const token = await this.getToken(botId);
+                if (!token || !active) return;
+                await sendChatAction({ botId, token, chatId, action: "typing" });
+            } catch (error) {
+                active = false;
+                this.log("warn", "typing_status_failed", { botId, code: classifyDeliveryFailure(error).code });
+                return;
+            }
+            if (active) timer = setTimeout(() => void tick(), this.typingIntervalMs);
+        };
+        void tick();
+        try {
+            return await work();
+        } finally {
+            active = false;
+            if (timer) clearTimeout(timer);
+        }
+    }
+
     private async safeContinuation(
         work: () => Promise<ConversationOutcome>,
         row: StoredInboundMessage,
         pending: StoredPendingQuestion,
     ): Promise<ConversationOutcome> {
         try {
-            return await work();
+            return await this.withTyping(row.botId, row.chatId, work);
         } catch {
             return {
                 status: "blocked",
