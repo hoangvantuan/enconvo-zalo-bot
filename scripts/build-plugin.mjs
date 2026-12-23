@@ -34,6 +34,38 @@ function runEnconvo(repoRoot, cwd, args, env) {
     }
 }
 
+/**
+ * Return a copy of the plugin manifest for a tagged build: the plugin id, titles, and every
+ * route the host calls back (`dataProxy`, `executeProxy`, lifecycle) name `target.pluginId`.
+ */
+export function taggedManifest(source, target) {
+    const pkg = structuredClone(source);
+    const retarget = (route) => typeof route === "string" && route.startsWith(BASE_PLUGIN_ID + "/")
+        ? target.pluginId + route.slice(BASE_PLUGIN_ID.length)
+        : route;
+    pkg.name = target.pluginId;
+    pkg.title = `${pkg.title} (${target.label})`;
+    if (Array.isArray(pkg.commands)) {
+        pkg.commands = pkg.commands.map((cmd) => ({
+            ...cmd,
+            preferences: cmd.preferences?.map((pref) => ({
+                ...pref,
+                ...(pref.dataProxy ? { dataProxy: retarget(pref.dataProxy) } : {}),
+                ...(pref.executeProxy ? { executeProxy: retarget(pref.executeProxy) } : {}),
+            })),
+            title: `${cmd.title} (${target.label})`,
+            description:
+                typeof cmd.description === "string"
+                    ? cmd.description.replaceAll(BASE_PLUGIN_ID + "/", target.pluginId + "/")
+                    : cmd.description,
+        }));
+    }
+    if (pkg.lifecycle?.onApiServerStarted?.path) {
+        pkg.lifecycle.onApiServerStarted.path = retarget(pkg.lifecycle.onApiServerStarted.path);
+    }
+    return pkg;
+}
+
 function stageTaggedSource(repoRoot, target) {
     const nodeModules = path.join(repoRoot, "node_modules");
     if (!fs.existsSync(nodeModules)) {
@@ -72,25 +104,7 @@ function stageTaggedSource(repoRoot, target) {
         );
 
         const pkgPath = path.join(stageDir, "package.json");
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-        pkg.name = target.pluginId;
-        pkg.title = `${pkg.title} (${target.label})`;
-        if (Array.isArray(pkg.commands)) {
-            pkg.commands = pkg.commands.map((cmd) => ({
-                ...cmd,
-                preferences: cmd.preferences?.map((pref) => pref.dataProxy === "zalo_bot/bot_choices"
-                    ? { ...pref, dataProxy: target.pluginId + "/bot_choices" }
-                    : pref),
-                title: `${cmd.title} (${target.label})`,
-                description:
-                    typeof cmd.description === "string"
-                        ? cmd.description.replaceAll("zalo_bot/", `${target.pluginId}/`)
-                        : cmd.description,
-            }));
-        }
-        if (pkg.lifecycle?.onApiServerStarted?.path === "zalo_bot/on_api_server_started") {
-            pkg.lifecycle.onApiServerStarted.path = `${target.pluginId}/on_api_server_started`;
-        }
+        const pkg = taggedManifest(JSON.parse(fs.readFileSync(pkgPath, "utf8")), target);
         fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
         return stageDir;
     } catch (error) {
