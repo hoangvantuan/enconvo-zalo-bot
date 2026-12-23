@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- Group chats: the bot answers its verified owner in any Group it belongs to, when the owner mentions it or replies to it. Other members are ignored before downloads or Agent calls. Each Group has its own session (ADR 0007).
+- Standard sessions: a verified chat without a Project Binding uses an ordinary Enconvo session for the bot's Agent.
+- Bot settings can add, edit, enable and disable bots and select one Agent per bot; several bots may share one Agent while Projects, sessions and permission checks stay per conversation.
+- **Apply** button in **Apply Zalo Bot Settings**, backed by the private route `zalo_bot/apply_bot_settings`, so saved settings can be applied from Enconvo web.
+- Side-by-side dev builds with an isolated plugin ID via `ZALO_BOT_PLUGIN_TAG` (`npm run build:dev`).
+
+### Changed
+
+- Project conversations honour the Agent's native Enconvo Memory settings instead of plugin-specific Memory limits.
+- Changing a Binding or a bot's Agent starts a fresh session and retires pending work for that chat.
+- Groups need no per-Group enabling and no whole-Group source clearance; to stop the bot in a Group, remove it from the Group.
+
+### Fixed
+
+- Group events from the owner were rejected because real Zalo payloads carry no mention field.
+- The webhook validator dropped events whose undocumented `reply_to_message` field had an unexpected shape.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
