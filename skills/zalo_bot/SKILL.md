@@ -118,3 +118,4 @@ The task calls `zalo_bot/send` directly, with no Agent turn; checked on a real b
 - **No reply after pairing:** Call `status` and `binding/list` to confirm `polling.running` is true, `owner` is set, a binding exists, and `maintenance` is not paused.
 - **Stuck or uncertain delivery:** Call `delivery/list`. Never auto-reconcile as `not_delivered` without confirming with the user whether the message already appeared in Zalo (to avoid duplicate sends).
 - **Attachment rejected:** Only PNG, JPEG, WebP (<= 10 MB, <= 25 MP) and PDF (<= 50 MB, <= 100 pages) are supported.
+- **Voice message gets "type instead":** The bot cannot transcribe voice yet; it asks the owner to type. Stickers are ignored on purpose. Links reach the Agent as text.

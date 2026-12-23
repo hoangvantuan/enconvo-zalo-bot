@@ -893,16 +893,25 @@ function normalizeInboundMessage(raw: unknown): NormalizedInboundMessage | null 
             id: chat.id,
             type: typeof chat.chat_type === "string" ? chat.chat_type : "",
         },
-        text:
-            typeof message.text === "string" && message.text.length > 0
-                ? message.text
-                : typeof message.caption === "string"
-                  ? message.caption
-                  : typeof message.text === "string"
-                    ? message.text
-                    : null,
+        text: inboundText(eventName, message),
         ...(media ? { media } : {}),
     };
+}
+
+/**
+ * The text the Agent sees. A link message carries the owner's words in `caption` and the link in
+ * `link_url` and `title`, so all three are joined; other messages use `text`, then `caption`.
+ */
+function inboundText(eventName: string, message: Record<string, any>): string | null {
+    if (eventName === "message.link.received") {
+        const parts = [message.caption, message.title, message.link_url]
+            .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+            .map((part) => part.trim());
+        return parts.length > 0 ? parts.join("\n") : null;
+    }
+    if (typeof message.text === "string" && message.text.length > 0) return message.text;
+    if (typeof message.caption === "string") return message.caption;
+    return typeof message.text === "string" ? message.text : null;
 }
 
 function extractNormalizedMedia(
@@ -1049,6 +1058,9 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
     if (message.photo_url !== undefined && (typeof message.photo_url !== "string" || message.photo_url.length > 4096)) return null;
     if (message.file_url !== undefined && (typeof message.file_url !== "string" || message.file_url.length > 4096)) return null;
     if (message.file_name !== undefined && (typeof message.file_name !== "string" || message.file_name.length > 512)) return null;
+    if (message.link_url !== undefined && (typeof message.link_url !== "string" || message.link_url.length > 4096)) return null;
+    if (message.title !== undefined && (typeof message.title !== "string" || message.title.length > 2048)) return null;
+    if (raw.event_name === "message.link.received" && !(typeof message.link_url === "string" && message.link_url.trim())) return null;
     const hasMedia =
         (typeof message.photo_url === "string" && message.photo_url.trim().length > 0) ||
         (typeof message.file_url === "string" && message.file_url.trim().length > 0);
@@ -1066,7 +1078,7 @@ function validateWebhookPayload(raw: unknown): NormalizedInboundMessage | null {
             isBot: from.is_bot,
         },
         chat: { id: chat.id, type: chat.chat_type },
-        text: typeof message.text === "string" ? message.text : null,
+        text: inboundText(raw.event_name, message),
         ...(media ? { media } : {}),
     };
 }
