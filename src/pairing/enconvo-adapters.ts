@@ -383,10 +383,19 @@ export interface EnconvoConfirmationOutcome {
  * Only an explicit `confirm` action calls the operator confirmation route with
  * the exact pending `candidateId` and `userId`.
  */
+/**
+ * An Alert answer of "cancel" faster than a person can read the dialog and press Hủy means the
+ * dialog was never shown: Enconvo's SDK turns "no answer" into "cancel", and headless Enconvo
+ * answers at once when no browser tab is open to show it in (issue #41).
+ */
+const MIN_HUMAN_ANSWER_MS = 1500;
+
 export async function confirmPendingOwnerInEnconvo(
     app: ZaloBotApp,
     alert: EnconvoAlertApi,
+    options: { now?: () => number } = {},
 ): Promise<EnconvoConfirmationOutcome> {
+    const now = options.now ?? Date.now;
     const statusResponse = await app.handleOperatorRequest(
         new Request("http://enconvo.local/operator/status", { method: "GET" }),
     );
@@ -397,6 +406,7 @@ export async function confirmPendingOwnerInEnconvo(
     }
 
     const displayName = oneLine(pending.displayName) || oneLine(pending.userId);
+    const shownAt = now();
     const action = await alert.show({
         title: "Xác nhận Bot owner",
         message:
@@ -409,6 +419,9 @@ export async function confirmPendingOwnerInEnconvo(
         cancel_button_text: "Hủy",
     });
     if (action !== "confirm") {
+        if (now() - shownAt < MIN_HUMAN_ANSWER_MS) {
+            return { confirmed: false, action: "none", status: current, error: "confirmation_unavailable" };
+        }
         return { confirmed: false, action: "cancel", status: current };
     }
 

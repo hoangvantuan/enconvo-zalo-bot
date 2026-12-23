@@ -6,6 +6,8 @@ import { getZaloBotPluginRuntime } from "../plugin/runtime.ts";
  * The optional body field `botId` selects one verified bot; it is required
  * when more than one bot is configured and ambiguous requests are refused.
  * A missing pending identity or a cancel action leaves the owner unset.
+ * When the dialog could not be shown (no Enconvo window or browser tab to show it in), it answers
+ * 409 `confirmation_unavailable` instead of a cancel.
  *
  * @private
  */
@@ -28,7 +30,9 @@ export default async function main(request: Request): Promise<Response> {
                 ? 409
                 : outcome.error === "bot_not_found"
                   ? 404
-                  : 200;
+                  : outcome.error === "confirmation_unavailable"
+                    ? 409
+                    : 200;
         return new Response(JSON.stringify(outcome), {
             status,
             headers: {

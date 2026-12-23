@@ -40,6 +40,12 @@ Send a JSON body with `action` (required) and optional `botId`:
 
 Opens Enconvo's native confirmation dialog for the pending paired owner. Body: `{}` (or `{ "botId": "..." }`).
 
+Answers:
+
+- `{ "confirmed": true }`: the user pressed Xác nhận; the owner is paired.
+- `{ "action": "cancel" }`: the user pressed Hủy; the owner stays unpaired.
+- `409 { "error": "confirmation_unavailable" }`: the dialog could not be shown. Headless Enconvo shows it only in an open Enconvo browser tab. Never report this as a cancel. Ask the user to open Enconvo in the browser and call again, or show the user the pending owner's display name from `status.pendingOwner`, ask them in this chat whether it is them, and on a clear yes call operator `pairing/confirm` with that `candidateId` and `userId`.
+
 ## Proactive messages
 
 Any Enconvo session, Agent or scheduled task can send one message to Zalo with `zalo_bot/send`. No Binding is needed, and the message does not enter any bot session. There are two kinds of destination:
@@ -104,7 +110,7 @@ The task calls `zalo_bot/send` directly, with no Agent turn; checked on a real b
    ```
 
 3. **Start polling** with `{"action":"polling/start"}`. If it returns `409 webhook_conflict`, explain that an existing webhook is set on Zalo and ask the user whether they want to stop/replace it or use webhook mode instead.
-4. **If `owner` is not paired**, run `{"action":"pairing/start"}`, share the one-time code, ask the user to send it to the bot in a **1:1 Zalo chat**, and once sent call `zalo_bot/confirm_owner` so they can approve in Enconvo's native dialog.
+4. **If `owner` is not paired**, run `{"action":"pairing/start"}`, share the one-time code, ask the user to send it to the bot in a **1:1 Zalo chat**, and once sent call `zalo_bot/confirm_owner` so they can approve in Enconvo's native dialog. On `confirmation_unavailable`, follow the fallback under `zalo_bot/confirm_owner`.
 5. **Bind the chat to a Project and Agent:**
    - Ask the user which Enconvo Project and Agent they want to connect, and look up the exact `projectId` and `agentKey` (`<extension>|<command>`) via Enconvo's workspace/agent Local API routes if available.
    - Leave Memory to Enconvo. Separate sessions do not isolate Memory, and synthetic compatibility turns may write to it.

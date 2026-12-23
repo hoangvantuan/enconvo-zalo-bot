@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/status` in a Group now replies in that Group instead of being withheld as `owner_changed`.
 - `/status`, `/new` and `/name` now work in a Group when the text starts with the bot mention (`@Bot /status`), which is how Zalo delivers Group messages. Before, they went to the Agent as normal text.
 - Webhook mode now passes an image caption to the Agent, as polling already did.
+- `zalo_bot/confirm_owner` answers `409 confirmation_unavailable` when Enconvo could not show the dialog (headless Enconvo with no browser tab open), instead of reporting it as the owner's cancel (#41).
 
 ## [0.2.1] - 2026-12-23
 
