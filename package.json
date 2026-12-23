@@ -1,7 +1,7 @@
 {
   "$schema": "https://enconvo.com/schemas/extension.json",
   "name": "zalo_bot",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "title": "Zalo Bot",
   "description": "Connect Enconvo Projects to Zalo through an explicitly paired bot owner.",
   "short_description": "Zalo Bot host compatibility and pairing",
