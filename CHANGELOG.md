@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - Proactive messages: the public routes `zalo_bot/send` and `zalo_bot/conversations` let any Enconvo session, Agent or scheduled task send Markdown text, an image or a file to the Bot owner or to a labelled Known Group, without a Binding (ADR 0008, #39).
