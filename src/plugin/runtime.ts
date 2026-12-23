@@ -57,6 +57,7 @@ export interface ZaloBotPluginRuntimeOptions {
     media?: import("../conversations/media.ts").ZaloBotMediaOptions;
     proactiveWaitMs?: number;
     proactiveMaintenancePollMs?: number;
+    typingIntervalMs?: number;
 }
 
 export interface ZaloBotPluginRuntime {
@@ -125,6 +126,7 @@ export async function createZaloBotPluginRuntime(
         media: options.media,
         proactiveWaitMs: options.proactiveWaitMs,
         proactiveMaintenancePollMs: options.proactiveMaintenancePollMs,
+        typingIntervalMs: options.typingIntervalMs,
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),

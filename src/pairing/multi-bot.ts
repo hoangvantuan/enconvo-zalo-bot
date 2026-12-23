@@ -63,6 +63,8 @@ export interface ZaloBotMultiRuntimeOptions {
     proactiveWaitMs?: number;
     /** How often a Proactive message checks whether a Maintenance pause ended; 1 s by default. */
     proactiveMaintenancePollMs?: number;
+    /** How often "typing" is repeated during an Agent turn; 4 s by default. */
+    typingIntervalMs?: number;
 }
 
 export type ProactiveAction = "conversations" | "send";
@@ -129,6 +131,8 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                     this.enabledTransport(input.botId).sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
                 sendFile: async (input) =>
                     this.enabledTransport(input.botId).sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+                sendChatAction: async (input) => this.enabledTransport(input.botId).sendChatAction(input.token, input.chatId, input.action),
+                typingIntervalMs: options.typingIntervalMs,
                 native: options.native,
                 dataDir: options.dataDir,
                 media: options.media,

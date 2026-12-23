@@ -75,6 +75,8 @@ export class FakeMultiZalo {
     updates = new Map<string, any[]>();
     getUpdatesErrors = new Map<string, string>();
     sendMessageBehavior: FakeSendMessageBehavior | null = null;
+    /** When false, sendChatAction answers `{ok: false}` like a Zalo refusal. */
+    chatActionOk = true;
     sendMediaBehavior: FakeSendMediaBehavior | null = null;
     setWebhookVerificationOk = true;
     private multipartIndex = 0;
@@ -203,6 +205,10 @@ export class FakeMultiZalo {
                     ok: true,
                     result: { ok: true, url: bot.webhookUrl ?? "", outcome: "webhook.ok", hint: "Your endpoint responded successfully." },
                 });
+                return;
+            }
+            if (method === "sendChatAction") {
+                send(this.chatActionOk ? { ok: true } : { ok: false, error: "chat action rejected", error_code: 400 });
                 return;
             }
             if (method === "getUpdates") {
@@ -475,6 +481,7 @@ export async function startMultiHarness(options: {
     media?: ZaloBotMediaOptions;
     proactiveWaitMs?: number;
     proactiveMaintenancePollMs?: number;
+    typingIntervalMs?: number;
 }): Promise<MultiHarness> {
     const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "zalo-multi-bot-"));
     const agentCalls: AuthorizedRecord[] = [];
@@ -495,6 +502,7 @@ export async function startMultiHarness(options: {
         media: options.media,
         proactiveWaitMs: options.proactiveWaitMs,
         proactiveMaintenancePollMs: options.proactiveMaintenancePollMs ?? 10,
+        typingIntervalMs: options.typingIntervalMs,
         onConversationOutcome: (outcome) => outcomes.push(outcome),
         logger: (entry) => logs.push(entry),
         onAuthorizedMessage: async (message, context) => {

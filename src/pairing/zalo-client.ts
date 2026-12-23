@@ -125,6 +125,11 @@ export class ZaloBotApi {
         }
     }
 
+    /** Shows a short status such as "typing" in the chat; answers `{ok: true}` and counts no quota per the Zalo docs. */
+    async sendChatAction(token: string, chatId: string, action: "typing"): Promise<unknown> {
+        return this.call(token, "sendChatAction", { chat_id: chatId, action }, undefined, this.requestTimeoutMs);
+    }
+
     async sendPhoto(
         token: string,
         chatId: string,
