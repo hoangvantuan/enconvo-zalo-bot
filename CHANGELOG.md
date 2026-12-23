@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - `/status` in a Group now replies in that Group instead of being withheld as `owner_changed`.
+- `/status`, `/new` and `/name` now work in a Group when the text starts with the bot mention (`@Bot /status`), which is how Zalo delivers Group messages. Before, they went to the Agent as normal text.
 
 ## [0.2.1] - 2026-12-23
 

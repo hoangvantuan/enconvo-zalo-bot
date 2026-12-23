@@ -175,6 +175,24 @@ test("/name labels a Known Group, renames it, refuses a duplicate label, and con
     }
 });
 
+test("Group commands work when the text starts with the bot mention, as Zalo delivers it", async () => {
+    // Zalo delivers a Group event only when the owner types @ and picks the bot, and the
+    // mention stays in the text as plain "@<bot name> " before the command.
+    const env = await start();
+    try {
+        await env.groupSay(GROUP_1, "@Bot Thử /status");
+        await env.groupSay(GROUP_1, "@Bot Thử /name Team A");
+        assert.match(lastText(env.fake, GROUP_1), /labelled "Team A"/);
+        const listed = await env.conversations();
+        assert.deepEqual(listed.body.destinations, [
+            { to: "owner", type: "owner" },
+            { to: "Team A", type: "group", label: "Team A" },
+        ]);
+    } finally {
+        await env.stop();
+    }
+});
+
 function writeTemp(dir: string, name: string, bytes: Uint8Array | string): string {
     const file = path.join(dir, name);
     fs.writeFileSync(file, bytes);

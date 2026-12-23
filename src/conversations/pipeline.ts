@@ -144,6 +144,18 @@ function detectCommand(text: string): "status" | "new" | "name" | null {
     return null;
 }
 
+/**
+ * In a Group, Zalo delivers only messages where the owner typed @ and picked the bot, and the
+ * mention stays in the text ("@Bot name /status"). Returns the text from the command on, so
+ * commands work there; any other text is returned unchanged.
+ */
+function withoutLeadingMention(text: string): string {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("@")) return text;
+    const match = /\s\/(?:status|new|name)(?:\s|$)/.exec(trimmed);
+    return match ? trimmed.slice(match.index + 1) : text;
+}
+
 const GROUP_LABEL_MAX_LENGTH = 50;
 
 /** Validates the label in `/name <label>`; null when it cannot be used. */
@@ -263,7 +275,8 @@ export class ConversationPipeline {
         if (mediaDescriptor) {
             binding = await this.conversations.getBinding(botId, message.chat.id);
         }
-        const textValue = typeof message.text === "string" ? message.text : "";
+        const rawText = typeof message.text === "string" ? message.text : "";
+        const textValue = isGroup ? withoutLeadingMention(rawText) : rawText;
         const now = this.now();
         const input: EnqueueInboundInput = {
             botId,
