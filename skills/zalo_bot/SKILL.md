@@ -3,12 +3,12 @@ name: zalo_bot
 description: Connect Enconvo Projects to Zalo through an explicitly paired bot owner.
 metadata:
   author: hoangvantuan
-  version: "0.1.1"
+  version: "0.2.0"
 ---
 
 # Zalo Bot
 
-The Zalo Bot plugin connects official Zalo Bot accounts to Enconvo Projects and Agents over loopback-only Local API routes. In `0.1.0`, private 1:1 chats over long polling are supported; group chats remain disabled, and HTTPS webhook mode requires the user's own external HTTPS tunnel forwarding only `zalo_bot/webhook`.
+The Zalo Bot plugin connects official Zalo Bot accounts to Enconvo Projects and Agents over loopback-only Local API routes. In `0.1.0`, private 1:1 chats over long polling are supported; group chats are owner-only (mention or reply to the bot) in any Group the bot belongs to, and HTTPS webhook mode requires the user's own external HTTPS tunnel forwarding only `zalo_bot/webhook`.
 
 ## Safety rules
 
@@ -56,13 +56,13 @@ Opens Enconvo's native confirmation dialog for the pending paired owner. Body: `
 4. **If `owner` is not paired**, run `{"action":"pairing/start"}`, share the one-time code, ask the user to send it to the bot in a **1:1 Zalo chat**, and once sent call `zalo_bot/confirm_owner` so they can approve in Enconvo's native dialog.
 5. **Bind the chat to a Project and Agent:**
    - Ask the user which Enconvo Project and Agent they want to connect, and look up the exact `projectId` and `agentKey` (`<extension>|<command>`) via Enconvo's workspace/agent Local API routes if available.
-   - Check the Agent's **Memory** policy: `binding/set` requires either **both** Memory controls off, or native Project **read-only** Memory (`enable_memory=true`, `memory_scope=none`, `memory_write=false`). Shared memory scopes or `memory_write=true` are blocked.
+   - Leave Memory to Enconvo. Separate sessions do not isolate Memory, and synthetic compatibility turns may write to it.
    - Call `binding/set` with `chatId` (the paired owner's Zalo `userId` for 1:1), `projectId`, and `agentKey`.
 6. **Verify** by asking the user to send `/status` or a short message to the bot in Zalo, then inspect `status` if needed.
 
 ## Troubleshooting
 
-- **Binding blocked on Memory:** Check the target Agent's Memory settings (`enable_memory`, `memory_scope`, `memory_write`). Switch to Memory off or `memory_scope=none` + `memory_write=false`.
+
 - **No reply after pairing:** Call `status` and `binding/list` to confirm `polling.running` is true, `owner` is set, a binding exists, and `maintenance` is not paused.
 - **Stuck or uncertain delivery:** Call `delivery/list`. Never auto-reconcile as `not_delivered` without confirming with the user whether the message already appeared in Zalo (to avoid duplicate sends).
 - **Attachment rejected:** Only PNG, JPEG, WebP (<= 10 MB, <= 25 MP) and PDF (<= 50 MB, <= 100 pages) are supported.

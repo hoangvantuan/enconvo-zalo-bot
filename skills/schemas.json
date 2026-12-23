@@ -2,7 +2,7 @@
   {
     "name": "compatibility_check",
     "title": "Check Host Compatibility",
-    "description": "Verify Enconvo Workspace, Project, Agent, tools, sources and Memory controls, then run correlated synthetic turns and report a redacted pass or blocked result.",
+    "description": "Verify Enconvo Workspace, Project, Agent, tools and sources, then run correlated synthetic turns using native Memory settings and report a redacted pass or blocked result.",
     "routePath": "zalo_bot/compatibility_check"
   },
   {
@@ -10,6 +10,12 @@
     "title": "Zalo Bot",
     "description": "Show Zalo Bot pairing, authenticated webhook receiver and deliberate polling status. Set the official Zalo Bot token in protected settings; operator actions use the private Local API route zalo_bot/operator.",
     "routePath": "zalo_bot/zalo_bot"
+  },
+  {
+    "name": "bot_settings",
+    "title": "Apply Zalo Bot Settings",
+    "description": "Choose an action in settings, then run this command or click Apply. Refresh the bot list after applying changes.",
+    "routePath": "zalo_bot/bot_settings"
   },
   {
     "name": "compatibility",
