@@ -86,15 +86,17 @@ To remind the owner at a set time, create a one-time scheduled task with `cron/j
 }
 ```
 
-Use a Group label in `to` to remind a Group. For a 5-field cron expression (for example `0 9 * * 1`), the reminder repeats; leave out `max_runs`.
+The task calls `zalo_bot/send` directly, with no Agent turn; checked on a real bot on 2026-12-23. The cron skill calls `path` + `params` legacy, so if `cron/jobs/create` refuses it, create an agent task whose `message` asks the Agent to call `zalo_bot/send` with these params. Use a Group label in `to` to remind a Group. For a 5-field cron expression (for example `0 9 * * 1`), the reminder repeats; leave out `max_runs`.
 
 ## Guided first-time setup (private 1:1 over long polling)
 
 1. **Check current status** with `zalo_bot/operator` (`{"action":"status"}`).
 2. **If `tokenConfigured` is false**, ask the user to run this command in their terminal so the token never enters chat or shell history:
 
+   It works in bash and zsh (zsh has no `read -p`, so the prompt is printed first):
+
    ```sh
-   read -rs -p "Zalo Bot token: " ZALO_BOT_TOKEN; echo
+   printf 'Zalo Bot token: '; IFS= read -rs ZALO_BOT_TOKEN; echo
    curl --noproxy '*' -sS -X POST http://127.0.0.1:54535/api/zalo_bot/operator \
      -H "Content-Type: application/json" \
      -d "$(node -e 'console.log(JSON.stringify({action:"token",token:process.argv[1]}))' "$ZALO_BOT_TOKEN")"
