@@ -6,7 +6,13 @@ import { ZaloApiError } from "../pairing/zalo-client.ts";
 import type { LogEntry, LogSink } from "../pairing/types.ts";
 import { classifyDeliveryFailure, splitUnicodeText } from "./delivery.ts";
 import type { AuthorizationSnapshot } from "./pipeline.ts";
-import type { ProactiveSendRecord, SqliteConversationStore } from "./sqlite-store.ts";
+import {
+    RESERVED_GROUP_LABELS,
+    groupLabelKey,
+    normalizeGroupLabel,
+    type ProactiveSendRecord,
+    type SqliteConversationStore,
+} from "./sqlite-store.ts";
 
 /** Zalo sendPhoto multipart limit (https://bot.zaloplatforms.com/docs/apis/sendPhoto/). */
 export const PROACTIVE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
@@ -188,8 +194,9 @@ export class ProactiveMessenger {
         const id = `pm-${randomUUID()}`;
         this.store.createProactiveSend({ id, botId, destination: target.to, partsTotal: parts.length }, this.now());
         this.log("info", "proactive_send_started", { botId, parts: parts.length, destination: target.kind });
-        const job = this.deliver(id, botId, target, parts).catch(() => {
-            this.finish(id, botId, "failed", 0, "send_failed");
+        const progress = { sent: 0 };
+        const job = this.deliver(id, botId, target, parts, progress).catch(() => {
+            this.finish(id, botId, "failed", progress.sent, "send_failed");
         });
         this.jobs.add(job);
         void job.finally(() => this.jobs.delete(job));
@@ -218,16 +225,17 @@ export class ProactiveMessenger {
         if (typeof raw !== "string" || raw.trim().length === 0) {
             return { sent: false, note: '`to` is required: "owner" or a Group label from zalo_bot/conversations.' };
         }
-        const to = raw.trim().replace(/\s+/g, " ").normalize("NFC");
-        if (to.toLocaleLowerCase("und") === "owner") return { to: "owner", kind: "owner" };
-        if (to.toLocaleLowerCase("und") === UNLABELLED) {
+        const to = normalizeGroupLabel(raw);
+        const key = groupLabelKey(to);
+        if (key === "owner") return { to: "owner", kind: "owner" };
+        if (RESERVED_GROUP_LABELS.has(key)) {
             return {
                 sent: false,
                 note: "An unlabelled Group cannot be chosen. Ask the owner to send /name <label> in that Group.",
             };
         }
         const group = this.groupsEnabled() ? this.store.findGroupByLabel(botId, to) : null;
-        if (!group || !group.label) {
+        if (!group?.label) {
             return {
                 sent: false,
                 note: "No Known Group has this label. Use zalo_bot/conversations to see the labels, or ask the owner to send /name <label> in the Group.",
@@ -243,7 +251,8 @@ export class ProactiveMessenger {
         const hasFile = params.file !== undefined && params.file !== null && params.file !== "";
         if (hasImage && hasFile) return "Send either `image` or `file`, not both.";
         const parts: Part[] = [];
-        for (const chunk of splitUnicodeText(typeof text === "string" ? text.trim() : "", PROACTIVE_TEXT_CHUNK)) {
+        const body = typeof text === "string" && text.trim().length > 0 ? text.trimEnd() : "";
+        for (const chunk of splitUnicodeText(body, PROACTIVE_TEXT_CHUNK)) {
             parts.push({ kind: "text", text: chunk });
         }
         if (hasImage) {
@@ -277,7 +286,7 @@ export class ProactiveMessenger {
         return !this.stopping;
     }
 
-    private async deliver(id: string, botId: string, target: Target, parts: Part[]): Promise<void> {
+    private async deliver(id: string, botId: string, target: Target, parts: Part[], progress: { sent: number }): Promise<void> {
         let sent = 0;
         for (const part of parts) {
             if (!(await this.waitForResume(botId))) {
@@ -323,6 +332,7 @@ export class ProactiveMessenger {
                 return;
             }
             sent += 1;
+            progress.sent = sent;
             this.store.updateProactiveSend(id, { status: "pending", partsSent: sent }, this.now());
         }
         this.finish(id, botId, "sent", sent, null);

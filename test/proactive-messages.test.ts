@@ -296,6 +296,9 @@ test("answers pending with an id when Zalo is slower than the wait, and the id l
         assert.match(pending.body.id, /^pm-/);
         assert.equal(typeof pending.body.note, "string");
         assert.equal((await env.send({ id: pending.body.id })).body.pending, true);
+        const mixed = await env.send({ id: pending.body.id, to: "owner", text: "again" });
+        assert.equal(mixed.body.sent, false);
+        assert.equal(typeof mixed.body.note, "string");
         release();
         await waitFor(async () => (await env.send({ id: pending.body.id })).body.sent === true, "pending send confirmed");
         assert.equal(env.fake.callsFor("sendMessage").filter((call) => call.body.text === "slow").length, 1);

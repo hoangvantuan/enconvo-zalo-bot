@@ -38,6 +38,7 @@ import {
 } from "./media.ts";
 import { ConversationMedia } from "./media-runtime.ts";
 import type { EnconvoNativeApi } from "../pairing/enconvo-adapters.ts";
+import { RESERVED_GROUP_LABELS, groupLabelKey, normalizeGroupLabel } from "./sqlite-store.ts";
 import type {
     ConversationSummary,
     DeliveryItemView,
@@ -144,14 +145,13 @@ function detectCommand(text: string): "status" | "new" | "name" | null {
 }
 
 const GROUP_LABEL_MAX_LENGTH = 50;
-const RESERVED_GROUP_LABELS = new Set(["owner", "unlabelled"]);
 
 /** Validates the label in `/name <label>`; null when it cannot be used. */
 function parseGroupLabel(text: string): string | null {
-    const label = text.trim().replace(/^\/name/, "").trim().replace(/\s+/g, " ").normalize("NFC");
+    const label = normalizeGroupLabel(text.trim().replace(/^\/name/, ""));
     if (label.length === 0 || label.length > GROUP_LABEL_MAX_LENGTH) return null;
     if (/[\u0000-\u001f\u007f]/.test(label)) return null;
-    if (RESERVED_GROUP_LABELS.has(label.toLocaleLowerCase("und"))) return null;
+    if (RESERVED_GROUP_LABELS.has(groupLabelKey(label))) return null;
     return label;
 }
 
@@ -694,6 +694,11 @@ export class ConversationPipeline {
     }
 
     private async processNameCommand(row: StoredInboundMessage): Promise<void> {
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseCommandClaim(row.seq, this.now());
+            return;
+        }
         const now = this.now();
         let reply: string;
         let outcome = "group_labelled";
@@ -715,11 +720,6 @@ export class ConversationPipeline {
                     outcome = "group_label_taken";
                 }
             }
-        }
-        const binding = await this.conversations.getBinding(row.botId, row.chatId);
-        if (this.store.isMaintenance(row.botId)) {
-            this.store.releaseCommandClaim(row.seq, this.now());
-            return;
         }
         try {
             this.store.saveCommandReply(row.seq, this.commandRouting(row, binding), splitUnicodeText(reply, 2000), this.now());

@@ -3,7 +3,7 @@ name: zalo_bot
 description: Connect Enconvo Projects to Zalo through an explicitly paired bot owner.
 metadata:
   author: hoangvantuan
-  version: "0.2.1"
+  version: "0.1.1"
 ---
 
 # Zalo Bot
@@ -70,7 +70,7 @@ Answers:
 - `{ "sent": true, "id", "to", "parts" }`: Zalo confirmed every part.
 - `{ "sent": false, "pending": true, "id", "note" }`: Zalo did not confirm within about 15 seconds, or the bot is in a Maintenance pause (the message waits for resumption). Check later with `{ "id": "<id>" }` and no `to`.
 - `{ "sent": false, "note" }`: refused (unknown, unlabelled or ambiguous destination, bad attachment, missing `botId`). Nothing was sent.
-- `{ "sent": false, "id", "error", "partsSent" }`: Zalo failed. `group_unavailable` means Zalo refused the Group (410 or 422): the Group is forgotten and nothing is resent until the owner addresses the bot there again. Quota errors are reported as they come; every message counts against the bot's monthly Zalo quota.
+- `{ "sent": false, "id", "error", "partsSent" }`: Zalo failed. `group_unavailable` means Zalo refused the Group (410 or 422): the Group is forgotten and nothing is resent until the owner addresses the bot there again. Quota errors are reported as they come; every message counts against the bot's monthly Zalo quota. `interrupted` (the plugin restarted), `network_error`, `invalid_response` and `send_unconfirmed` mean Zalo may have received some parts: ask the user to check Zalo before sending again.
 
 ### Recipe: remind later
 

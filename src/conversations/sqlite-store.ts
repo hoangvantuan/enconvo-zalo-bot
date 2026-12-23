@@ -234,9 +234,17 @@ export interface ReconcileResumeSummary {
     failed: number;
 }
 
+/** Words that name other destinations and so cannot be a Group label. */
+export const RESERVED_GROUP_LABELS: ReadonlySet<string> = new Set(["owner", "unlabelled"]);
+
+/** Trims, collapses whitespace and NFC-normalises a Group label as typed. */
+export function normalizeGroupLabel(raw: string): string {
+    return raw.trim().replace(/\s+/g, " ").normalize("NFC");
+}
+
 /** Case-insensitive comparison key for a Group label. */
 export function groupLabelKey(label: string): string {
-    return label.normalize("NFC").toLocaleLowerCase("und");
+    return normalizeGroupLabel(label).toLocaleLowerCase("und");
 }
 
 const SCHEMA = `

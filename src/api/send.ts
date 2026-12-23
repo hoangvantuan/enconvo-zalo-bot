@@ -38,7 +38,7 @@ export default async function main(request: Request): Promise<Response> {
     if (params instanceof Response) return params;
     try {
         const runtime = await getZaloBotPluginRuntime();
-        return await runtime.handleProactiveRequest("send", params as SendParams as Record<string, unknown>);
+        return await runtime.handleProactiveRequest("send", params);
     } catch {
         return proactiveJson(503, { error: "zalo_bot_unavailable", note: "The Zalo Bot plugin is not ready." });
     }

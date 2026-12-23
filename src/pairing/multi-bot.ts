@@ -194,7 +194,12 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         }
         const botId = selection.botId;
         if (action === "conversations") return json(200, this.proactive.conversations(botId));
-        if (params.id !== undefined && params.to === undefined) return json(200, this.proactive.check(botId, params.id));
+        if (params.id !== undefined) {
+            if (params.to !== undefined) {
+                return json(200, { sent: false, note: "Give `id` alone to check an earlier send, or `to` without `id` to send." });
+            }
+            return json(200, this.proactive.check(botId, params.id));
+        }
         return json(200, await this.proactive.send(botId, params));
     }
 
@@ -754,8 +759,8 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         const apps = [...this.scopedApps.values(), ...(this.legacyApp ? [this.legacyApp] : [])];
         this.scopedApps.clear();
         this.legacyApp = null;
-        await Promise.allSettled(apps.map((app) => app.close()));
         await this.proactive.close();
+        await Promise.allSettled(apps.map((app) => app.close()));
         if (this.pipeline) await this.pipeline.close(options);
     }
 }
