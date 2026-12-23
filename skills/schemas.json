@@ -27,5 +27,27 @@
       "properties": {},
       "required": []
     }
+  },
+  {
+    "name": "conversations",
+    "title": "conversations",
+    "description": "Lists where `zalo_bot/send` can deliver a Proactive message for one Zalo bot: `owner` (the Bot owner's private chat) and each Known Group, shown by its Group label or as \"unlabelled\". An unlabelled Group (`to: null`) cannot be chosen until the owner sends `/name <label>` in it. Answers `{destinations: [{to, type, label?}]}`. Raw chat ids are never returned.",
+    "routePath": "zalo_bot/conversations",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  {
+    "name": "send",
+    "title": "send",
+    "description": "Sends ONE Proactive message from any Enconvo session, Agent or scheduled task to Zalo, without a Binding: `to` is \"owner\" (the Bot owner's private chat) or a Group label listed by `zalo_bot/conversations`. The message is Markdown `text`, optionally with one `image` or one `file` given as a local path. Zalo has no mention field, so `@name` stays plain text. Waits about 15 s for Zalo: answers `{sent: true, id, to, parts}`, or `{sent: false, pending: true, id, note}` when Zalo has not confirmed yet or the bot is in a Maintenance pause (call again with only `id` to check). A refused request answers `sent: false` with a `note` and sends nothing; a Zalo failure answers `sent: false` with an `error`. If Zalo refuses a Group (HTTP 410/422) the Group is forgotten and nothing is resent. Every message counts against the bot's monthly Zalo quota.",
+    "routePath": "zalo_bot/send",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
   }
 ]
