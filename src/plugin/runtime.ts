@@ -296,20 +296,29 @@ function readBundleStamp(): string | undefined {
     }
 }
 
-/** Returns the runtime shared by the plugin's private Local API routes. */
-export async function getZaloBotPluginRuntime(): Promise<ZaloBotPluginRuntime> {
+/**
+ * Returns the runtime shared by the plugin's private Local API routes. When the
+ * route bundle on disk changed (plugin update or reinstall), the old runtime is
+ * closed and the new one restores polling the operator left running, as the
+ * startup hook does. `deps` replaces the real factory and bundle stamp in tests.
+ */
+export async function getZaloBotPluginRuntime(
+    deps: { create?: () => Promise<ZaloBotPluginRuntime>; readStamp?: () => string | undefined } = {},
+): Promise<ZaloBotPluginRuntime> {
+    const create = deps.create ?? createDefaultRuntime;
     const slot = runtimeSlot();
     if (slot.runtime) return slot.runtime;
-    const stamp = readBundleStamp();
+    const stamp = (deps.readStamp ?? readBundleStamp)();
     const stale = Boolean(slot.pending && stamp && slot.stamp !== stamp);
     if (!slot.pending || stale) {
         const previous = stale ? slot.pending : undefined;
         slot.stamp = stamp;
         slot.pending = (async () => {
-            if (previous) {
-                await previous.then((runtime) => runtime.close({ abandonInFlight: true })).catch(() => {});
-            }
-            return createDefaultRuntime();
+            if (!previous) return create();
+            await previous.then((runtime) => runtime.close({ abandonInFlight: true })).catch(() => {});
+            const runtime = await create();
+            await runtime.restorePollingOnStartup().catch(() => {});
+            return runtime;
         })().catch((error) => {
             if (slot.pending) slot.pending = undefined;
             slot.stamp = undefined;

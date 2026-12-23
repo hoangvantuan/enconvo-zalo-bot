@@ -14,3 +14,4 @@ Nguồn (issue, PR, commit, báo cáo agent) chỉ được trích dẫn, không
 ## Nhật ký
 
 - [triage-2026-12-22.md](triage-2026-12-22.md) — Đợt triage #29 (cài đặt từ web: thêm nút button) và #31 (test chập chờn do chờ sai số đếm, không phải máy chậm).
+- [phat-hanh-0.2.0.md](phat-hanh-0.2.0.md) — Phát hành 0.2.0 (2026-12-23), bot ngừng nhận tin sau cập nhật (#35), bot chính chưa chọn Agent → gắn Heiji.
