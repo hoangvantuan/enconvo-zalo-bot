@@ -248,8 +248,16 @@ export class ConversationPipeline {
         if (message.from?.isBot === true) return "ignored";
         if (message.from?.id !== owner.userId) return "ignored";
         const isGroup = message.chat.type === "GROUP";
-        const allowedEvents = new Set(["message.text.received", "message.image.received", "message.file.received"]);
+        const allowedEvents = new Set([
+            "message.text.received",
+            "message.image.received",
+            "message.file.received",
+            "message.link.received",
+            "message.voice.received",
+        ]);
         if (!allowedEvents.has(message.eventName)) return "ignored";
+        // The bot cannot hear voice messages yet (issue #44), so it answers with a request for text.
+        const isVoice = message.eventName === "message.voice.received";
         const mediaDescriptor =
             message.media && typeof message.media.url === "string" && message.media.url.length > 0
                 ? {
@@ -263,7 +271,7 @@ export class ConversationPipeline {
         if (message.eventName === "message.image.received" || message.eventName === "message.file.received") {
             if (!mediaDescriptor) return "ignored";
         }
-        if (!mediaDescriptor && typeof message.text !== "string") return "ignored";
+        if (!isVoice && !mediaDescriptor && typeof message.text !== "string") return "ignored";
         let binding = null;
         if (isGroup) {
             if (this.groupsMode !== "enabled") {
@@ -283,7 +291,7 @@ export class ConversationPipeline {
         if (mediaDescriptor) {
             binding = await this.conversations.getBinding(botId, message.chat.id);
         }
-        const rawText = typeof message.text === "string" ? message.text : "";
+        const rawText = !isVoice && typeof message.text === "string" ? message.text : "";
         const textValue = isGroup ? withoutLeadingMention(rawText) : rawText;
         const now = this.now();
         const input: EnqueueInboundInput = {
@@ -299,7 +307,7 @@ export class ConversationPipeline {
             text: textValue,
             ownerUserId: owner.userId,
             ownerChatId: owner.chatId,
-            command: mediaDescriptor ? null : detectCommand(textValue),
+            command: isVoice ? "voice" : mediaDescriptor ? null : detectCommand(textValue),
             now,
         };
         let attachmentRows: ReturnType<ConversationMedia["prepareAttachments"]> = [];
@@ -655,6 +663,10 @@ export class ConversationPipeline {
             await this.processNameCommand(row);
             return;
         }
+        if (row.command === "voice") {
+            await this.processVoiceMessage(row);
+            return;
+        }
         this.store.finishInbox(row.seq, "blocked", "unknown_command", this.now());
     }
 
@@ -712,6 +724,23 @@ export class ConversationPipeline {
                   hostSessionId: "",
                   chatType,
               };
+    }
+
+    private async processVoiceMessage(row: StoredInboundMessage): Promise<void> {
+        const binding = await this.conversations.getBinding(row.botId, row.chatId);
+        if (this.store.isMaintenance(row.botId)) {
+            this.store.releaseCommandClaim(row.seq, this.now());
+            return;
+        }
+        const reply = "I can't listen to voice messages yet. Please type your message instead.";
+        try {
+            this.store.saveCommandReply(row.seq, this.commandRouting(row, binding), splitUnicodeText(reply, 2000), this.now());
+        } catch {
+            this.store.finishInbox(row.seq, "failed", "result_persist_failed", this.now());
+            this.log("warn", "command_reply_persist_failed", { botId: row.botId });
+            return;
+        }
+        this.log("info", "voice_message_unsupported", { botId: row.botId });
     }
 
     private async processNameCommand(row: StoredInboundMessage): Promise<void> {

@@ -12,11 +12,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/name <label>` in a Group sets that Group's label for Proactive messages.
 - Operator action `webhook/test` asks Zalo to call the webhook now and reports its `outcome` and `hint`, for webhook troubleshooting (#43).
 - Zalo shows "typing" in the private chat or Group while the Agent answers (`sendChatAction`, repeated every 4 s). A refused status is logged once and never blocks the answer (#42).
+- Link messages reach the Agent as text: the owner's caption, the page title and the URL (#45).
+- A voice message now gets a reply asking the owner to type instead; before, the bot stayed silent. Voice transcription is not available yet (#44).
 
 ### Fixed
 
 - `/status` in a Group now replies in that Group instead of being withheld as `owner_changed`.
 - `/status`, `/new` and `/name` now work in a Group when the text starts with the bot mention (`@Bot /status`), which is how Zalo delivers Group messages. Before, they went to the Agent as normal text.
+- Webhook mode now passes an image caption to the Agent, as polling already did.
 
 ## [0.2.1] - 2026-12-23
 

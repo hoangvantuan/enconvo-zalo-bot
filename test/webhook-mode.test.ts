@@ -874,3 +874,43 @@ test("an owner Group reply over webhook is answered whatever shape Zalo gives th
         fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
+
+test("webhook delivers a link message to the Agent and refuses a link event without link_url", async () => {
+    const fake = new FakeMultiZalo();
+    fake.addBot({ token: TOKEN_A, botId: BOT_A, accountName: "bot.WebhookA" });
+    await fake.start();
+    const enconvo = new FakeEnconvoNative();
+    const host = hostWithProjects();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-webhook-link-"));
+    let harness: MultiHarness | null = null;
+    try {
+        harness = await startMultiHarness({ fake, enconvo, host, dataDir });
+        await setupWebhookBot(harness, fake, enconvo, { token: TOKEN_A, ownerId: OWNER_A, chatId: CHAT_A, projectId: "proj-alpha" });
+        const linkEvent = (messageId: string, fields: Record<string, unknown>) => ({
+            event_name: "message.link.received",
+            message: {
+                message_id: messageId,
+                date: Date.now(),
+                message_type: "CHAT_LINK",
+                from: { id: OWNER_A, display_name: "Owner", is_bot: false },
+                chat: { id: CHAT_A, chat_type: "PRIVATE" },
+                ...fields,
+            },
+        });
+        const missing = await sendWebhook(harness, fake, TOKEN_A, linkEvent("m-link-missing", { caption: "no link" }));
+        assert.notEqual(missing.status, 200);
+        const accepted = await sendWebhook(
+            harness,
+            fake,
+            TOKEN_A,
+            linkEvent("m-link", { link_url: "https://news.example.test/hook-link", title: "Hook Link", caption: "" }),
+        );
+        assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+        await waitFor(() => host.agentCalls().length === 1, "Agent called for the webhook link");
+        assert.match(String(host.agentCalls()[0]!.params.message), /https:\/\/news\.example\.test\/hook-link/);
+    } finally {
+        await harness?.stop();
+        await fake.close();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
