@@ -2,7 +2,7 @@
 
 Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://bot.zapps.me/) with explicit owner pairing, per-conversation isolation, and durable message delivery.
 
-## Current status (`0.1.x`)
+## Current status (`0.2.x`)
 
 | Capability | Status | Notes |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ Connect Enconvo Projects and Agents to the official [Zalo Bot Platform](https://
 | Private chat commands | Ready | `/status` (read-only) and `/new` (fresh session) |
 | HTTPS webhook intake | Beta / unverified live | Implemented and tested against local doubles; public HTTPS ingress not yet tested live |
 | Group chats | Owner-only: mention or reply to the bot in any Group it belongs to | See [ADR 0007](docs/adr/0007-owner-only-groups-without-clearance.md) |
-| Native setup UI wizard | Not yet built | Initial setup runs via Enconvo's Local API or with an Enconvo Agent using the bundled skill |
+| Native setup UI wizard | Not yet built | Initial setup runs via Enconvo's Local API or with an Enconvo Agent using the bundled skill; bot settings can be applied with the **Apply** button, including from Enconvo web |
 
 ## Requirements
 
@@ -41,7 +41,7 @@ If you previously installed `zalo_bot` from source or a `.zip`, switch once so u
 
 ## Quickstart (private 1:1 over long polling)
 
-> **Setup note:** `0.1.x` does not ship a graphical setup wizard yet. You can run the steps below in a terminal against Enconvo's loopback-only Local API (`http://127.0.0.1:54535`), or ask an Enconvo Agent to walk you through setup using the bundled `zalo_bot` skill (still enter your bot token directly in your terminal rather than pasting it into chat).
+> **Setup note:** `0.2.x` does not ship a graphical setup wizard yet. You can run the steps below in a terminal against Enconvo's loopback-only Local API (`http://127.0.0.1:54535`), or ask an Enconvo Agent to walk you through setup using the bundled `zalo_bot` skill (still enter your bot token directly in your terminal rather than pasting it into chat).
 
 ### 1. Save your bot token
 
