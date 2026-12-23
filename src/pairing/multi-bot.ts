@@ -8,6 +8,7 @@ import {
     type ConversationOutcome,
 } from "../conversations/index.ts";
 import { ConversationPipeline } from "../conversations/pipeline.ts";
+import { ProactiveMessenger } from "../conversations/proactive.ts";
 import { SqliteConversationStore } from "../conversations/sqlite-store.ts";
 import type { ZaloBotMediaOptions } from "../conversations/media.ts";
 import { createZaloBotApp } from "./app.ts";
@@ -58,7 +59,13 @@ export interface ZaloBotMultiRuntimeOptions {
     timeZone?: string;
     groupsMode?: "disabled" | "enabled";
     media?: ZaloBotMediaOptions;
+    /** How long `zalo_bot/send` waits for Zalo before answering pending; 15 s by default. */
+    proactiveWaitMs?: number;
+    /** How often a Proactive message checks whether a Maintenance pause ended; 1 s by default. */
+    proactiveMaintenancePollMs?: number;
 }
+
+export type ProactiveAction = "conversations" | "send";
 
 type DiscoveredBots = {
     legacyBotId: string | null;
@@ -83,6 +90,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
     private readonly zalo: ZaloBotApi;
     private readonly conversations: ConversationService | null;
     private readonly pipeline: ConversationPipeline | null;
+    private readonly proactive: ProactiveMessenger;
     private legacyApp: ZaloBotApp | null = null;
     private readonly scopedApps = new Map<string, ZaloBotApp>();
 
@@ -138,6 +146,61 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         } else {
             this.pipeline = null;
         }
+        this.proactive = new ProactiveMessenger({
+            store,
+            getAuthorization: (botId) => this.getBotAuthorization(botId),
+            getToken: (botId) => this.getBotToken(botId),
+            sendText: async (input) => this.enabledTransport(input.botId).sendMessage(input.token, input.chatId, input.text),
+            sendPhoto: async (input) =>
+                this.enabledTransport(input.botId).sendPhoto(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+            sendFile: async (input) =>
+                this.enabledTransport(input.botId).sendFile(input.token, input.chatId, input.bytes, input.fileName, input.mimeType),
+            groupsMode: options.groupsMode,
+            waitMs: options.proactiveWaitMs,
+            maintenancePollMs: options.proactiveMaintenancePollMs,
+            logger: this.logger,
+            now: options.now,
+        });
+    }
+
+    /**
+     * Public Proactive message routes (ADR 0008). `botId` is required when
+     * more than one bot is configured. Responses carry no token, raw chat id
+     * or message body.
+     */
+    async handleProactiveRequest(action: ProactiveAction, params: Record<string, unknown>): Promise<Response> {
+        let selector = "";
+        if (params.botId !== undefined && params.botId !== null) {
+            if (typeof params.botId !== "string" || params.botId.trim().length === 0) {
+                return json(400, { sent: false, error: "invalid_bot_selection", note: "`botId` must be a non-empty string." });
+            }
+            selector = params.botId.trim();
+        }
+        const discovered = await this.discoverBots();
+        const selection = await this.resolveExistingSelection(discovered, selector.length > 0, selector);
+        if (selection instanceof Response) {
+            const body = (await selection.json()) as { error?: string; bots?: string[] };
+            const note =
+                body.error === "bot_selection_required"
+                    ? "More than one Zalo bot is configured. Give `botId` (one of `bots`)."
+                    : "No Zalo bot has this `botId`.";
+            return json(selection.status, { sent: false, ...body, note });
+        }
+        if (!selection.botId) {
+            return json(409, { sent: false, error: "bot_not_configured", note: "Configure and verify a Zalo bot first." });
+        }
+        if (selection.app.isEnabled?.() === false) {
+            return json(409, { sent: false, error: "bot_disabled", note: "This Zalo bot is disabled. Enable it first." });
+        }
+        const botId = selection.botId;
+        if (action === "conversations") return json(200, this.proactive.conversations(botId));
+        if (params.id !== undefined) {
+            if (params.to !== undefined) {
+                return json(200, { sent: false, note: "Give `id` alone to check an earlier send, or `to` without `id` to send." });
+            }
+            return json(200, this.proactive.check(botId, params.id));
+        }
+        return json(200, await this.proactive.send(botId, params));
     }
 
     private enabledTransport(botId: string): ZaloBotApi {
@@ -696,6 +759,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
         const apps = [...this.scopedApps.values(), ...(this.legacyApp ? [this.legacyApp] : [])];
         this.scopedApps.clear();
         this.legacyApp = null;
+        await this.proactive.close();
         await Promise.allSettled(apps.map((app) => app.close()));
         if (this.pipeline) await this.pipeline.close(options);
     }

@@ -22,7 +22,7 @@ import type {
     LogSink,
     ZaloBotApp,
 } from "../pairing/index.ts";
-import { createZaloBotMultiRuntime } from "../pairing/multi-bot.ts";
+import { createZaloBotMultiRuntime, type ProactiveAction } from "../pairing/multi-bot.ts";
 import { PLUGIN_ID } from "./id.ts";
 
 /** Official Zalo Bot Platform API base (https://bot.zapps.me/docs/apis/getMe/). */
@@ -55,6 +55,8 @@ export interface ZaloBotPluginRuntimeOptions {
     timeZone?: string;
     groupsMode?: "disabled" | "enabled";
     media?: import("../conversations/media.ts").ZaloBotMediaOptions;
+    proactiveWaitMs?: number;
+    proactiveMaintenancePollMs?: number;
 }
 
 export interface ZaloBotPluginRuntime {
@@ -65,6 +67,8 @@ export interface ZaloBotPluginRuntime {
     restorePollingOnStartup(): Promise<Response>;
     /** Shows the pending identity in Enconvo for the selected bot and confirms only on explicit confirm. */
     confirmPendingOwner(botId?: string): Promise<EnconvoConfirmationOutcome>;
+    /** Serves the public Proactive message routes `zalo_bot/conversations` and `zalo_bot/send`. */
+    handleProactiveRequest(action: ProactiveAction, params: Record<string, unknown>): Promise<Response>;
     /** Stops polling and releases every listener lease held by this runtime. */
     close(options?: { abandonInFlight?: boolean }): Promise<void>;
 }
@@ -119,6 +123,8 @@ export async function createZaloBotPluginRuntime(
         timeZone: options.timeZone,
         groupsMode: options.groupsMode,
         media: options.media,
+        proactiveWaitMs: options.proactiveWaitMs,
+        proactiveMaintenancePollMs: options.proactiveMaintenancePollMs,
     });
     const app: ZaloBotApp = {
         handleOperatorRequest: (request) => multi.handleOperatorRequest(request),
@@ -132,6 +138,7 @@ export async function createZaloBotPluginRuntime(
         handleWebhookRequest: (request) => multi.handleWebhookRequest(request),
         restorePollingOnStartup: () => multi.restorePollingOnStartup(),
         confirmPendingOwner: (botId?: string) => multi.confirmPendingOwner(botId),
+        handleProactiveRequest: (action, params) => multi.handleProactiveRequest(action, params),
         close: (closeOptions) => multi.close(closeOptions),
     };
 }
