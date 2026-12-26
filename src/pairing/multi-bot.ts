@@ -120,6 +120,7 @@ export class ZaloBotMultiRuntime implements ZaloBotApp {
                   now: options.now,
                   timeZone: options.timeZone,
                   groupsMode: options.groupsMode === "disabled" ? "disabled" : "enabled",
+                  logger: this.logger,
               })
             : null;
         if (this.conversations) {

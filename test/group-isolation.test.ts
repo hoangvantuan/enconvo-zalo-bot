@@ -308,6 +308,7 @@ test("two Standard Groups and a private chat resume separate sessions with nativ
         if (route !== "agent/call/answer") return call(route, params);
         assert.equal(params.sessionId, ids[0]);
         assert.equal(params.questionId, "group-report");
+        host.latestAnswers.set(ids[0]!, "Continued original report");
         return { sessionId: ids[0], agent: AGENT, status: "done", answer: "Continued original report" };
     });
     host.agentQuestionOverride = undefined;

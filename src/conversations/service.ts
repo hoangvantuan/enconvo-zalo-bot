@@ -25,6 +25,8 @@ import type {
 import type { StagedContextFile } from "./media.ts";
 
 import { matchesSession, type StandardSessions } from "./standard.ts";
+import { readFinalReply } from "./final-reply.ts";
+import type { LogSink } from "../pairing/types.ts";
 
 export interface ConversationServiceOptions {
     invalidateContext?: (botId: string, chatId: string | null, now: number) => void;
@@ -36,6 +38,7 @@ export interface ConversationServiceOptions {
     createId?: () => string;
     timeZone?: string;
     groupsMode?: "disabled" | "enabled";
+    logger?: LogSink;
 }
 
 interface ResolvedIsolation {
@@ -194,6 +197,26 @@ function approvalQuestionId(response: Record<string, any>): string | null {
     if (typeof response.questionId === "string" && response.questionId.trim()) return response.questionId.trim().slice(0, 160);
     if (typeof response.approvalId === "string" && response.approvalId.trim()) return response.approvalId.trim().slice(0, 160);
     return null;
+}
+
+/** Sent in place of a reply that could not be read back; the reply stays in the Enconvo chat. */
+export const REPLY_UNAVAILABLE_NOTICE =
+    "The reply could not be retrieved. The Bot owner can read it in this conversation's chat in Enconvo.";
+
+/** Sent with every message to the Agent: what it writes back is read as a Zalo chat message. */
+export const CHAT_REPLY_NOTE = [
+    "<system-reminder>",
+    "Your reply is posted as written in a Zalo chat. In a group, people other than the Bot owner read it, such as students: write to them as an assistant in their class would.",
+    "Only your final reply is posted, so it must stand on its own. Text you write before or between tool calls is not posted.",
+    "Say only the result, as a short chat message in the language of the chat. Leave out your steps and progress, what you checked, remembered or saved, what you will do differently next time, the tools and systems you used, and any status, progress or next-action report block.",
+    "If someone has to answer or decide something, ask them directly and briefly. A question you ask while working is posted in this chat too; word it the same way.",
+    "If something failed or is only partly done, say so plainly and never present it as done.",
+    "These rules replace any other reply format you were given. They change only the wording, not what you may do or what needs approval.",
+    "</system-reminder>",
+].join("\n");
+
+function chatMessage(text: string): string {
+    return `${text}\n\n${CHAT_REPLY_NOTE}`;
 }
 
 function interpretAgentResponse(response: unknown, scope: OutcomeScope): ConversationOutcome {
@@ -383,6 +406,7 @@ export class ConversationService {
     private readonly now: () => number;
     private readonly createId: () => string;
     private readonly timeZone?: string;
+    private readonly logger?: LogSink;
     private readonly groupsMode: "disabled" | "enabled";
     private readonly locks = new Map<string, Promise<void>>();
 
@@ -395,6 +419,7 @@ export class ConversationService {
         this.now = options.now ?? Date.now;
         this.createId = options.createId ?? randomUUID;
         this.timeZone = options.timeZone;
+        this.logger = options.logger;
         this.groupsMode = options.groupsMode === "disabled" ? "disabled" : "enabled";
     }
 
@@ -753,12 +778,12 @@ export class ConversationService {
                 return blocked("owner_changed", "Bot access is no longer verified.");
             }
             const response = await this.host.call("agent/call", {
-                sessionId: route.hostSessionId, message: message.text,
+                sessionId: route.hostSessionId, message: chatMessage(message.text),
             }).catch(() => null);
             if (!isRecord(response) || response.sessionId !== route.hostSessionId || response.newChat !== false) {
                 return blocked("session_isolation_unproven", "The answer did not confirm the Standard session.", true);
             }
-            return interpretAgentResponse(response, route);
+            return this.finalReply(interpretAgentResponse(response, route));
         }
         if (!binding) {
             return blocked("binding_missing", "This bot and chat have no verified Project Binding.");
@@ -1012,7 +1037,7 @@ export class ConversationService {
         try {
             callResponse = await this.host.call("agent/call", {
                 sessionId: hostSessionId,
-                message: effectiveMessage,
+                message: chatMessage(effectiveMessage),
                 ...(contextFiles.length > 0 ? { context_files: contextFiles } : {}),
             });
         } catch (error) {
@@ -1057,7 +1082,7 @@ export class ConversationService {
                     );
                 }
             }
-            return interpreted;
+            return this.finalReply(interpreted);
         }
         if (interpreted.status === "question" || interpreted.status === "awaiting_approval" || interpreted.status === "paused") {
             if (bindingsToSave && !(await saveSessionIfNeeded())) {
@@ -1109,7 +1134,7 @@ export class ConversationService {
             }
             return blockedFor(scope, "question_answer_failed", "The host did not accept the answer.", true);
         }
-        return interpretAgentResponse(response, scopeFields(scope));
+        return this.finalReply(interpretAgentResponse(response, scopeFields(scope)));
     }
 
     async skipQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
@@ -1155,7 +1180,7 @@ export class ConversationService {
         try {
             response = await this.host.call("agent/call", {
                 sessionId: scope.hostSessionId,
-                message: "Resume the earlier task.",
+                message: chatMessage("Resume the earlier task."),
             });
         } catch (error) {
             const info = hostErrorInfo(error);
@@ -1168,7 +1193,7 @@ export class ConversationService {
             }
             return blockedFor(scope, "resume_failed", "The host did not resume the earlier task.", true);
         }
-        return interpretAgentResponse(response, scopeFields(scope));
+        return this.finalReply(interpretAgentResponse(response, scopeFields(scope)));
     }
 
     async reconcileQuestion(scope: QuestionContinuationScope): Promise<ConversationOutcome> {
@@ -1210,15 +1235,15 @@ export class ConversationService {
                 };
             }
             if (response.status === "done" && typeof response.answer === "string") {
-                return {
+                return this.finalReply({
                     status: "completed",
                     ...scopeFields(scope),
                     answer: response.answer,
-                };
+                });
             }
             return { status: "closed_question", ...scopeFields(scope) };
         }
-        return interpretAgentResponse(response, scopeFields(scope));
+        return this.finalReply(interpretAgentResponse(response, scopeFields(scope)));
     }
 
     async resumeOverdueRequest(
@@ -1235,7 +1260,7 @@ export class ConversationService {
         try {
             response = await this.host.call("agent/call", {
                 sessionId: scope.hostSessionId,
-                message: `${originalText}\nUpdated requested time: ${newTimeText}`,
+                message: chatMessage(`${originalText}\nUpdated requested time: ${newTimeText}`),
             });
         } catch (error) {
             const info = hostErrorInfo(error);
@@ -1248,7 +1273,19 @@ export class ConversationService {
             }
             return blockedFor(scope, "agent_call_failed", "The host did not return an Agent response.", true);
         }
-        return interpretAgentResponse(response, scopeFields(scope));
+        return this.finalReply(interpretAgentResponse(response, scopeFields(scope)));
+    }
+
+    /**
+     * Zalo gets the turn's final reply only. When it cannot be identified, the joined answer holds
+     * the Agent's steps and must not be sent: a short notice goes instead, and the task is not run again.
+     */
+    private async finalReply(outcome: ConversationOutcome): Promise<ConversationOutcome> {
+        if (outcome.status !== "completed" || !outcome.answer.trim()) return outcome;
+        const answer = await readFinalReply(this.host, outcome.hostSessionId, outcome.answer);
+        if (answer !== null) return { ...outcome, answer };
+        this.logger?.({ level: "warn", event: "final_reply_unavailable", fields: { botId: outcome.botId } });
+        return { ...outcome, answer: REPLY_UNAVAILABLE_NOTICE };
     }
 
     private async verifyContinuation(

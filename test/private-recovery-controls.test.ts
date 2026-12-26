@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { botTokenKey } from "../src/pairing/bot-storage.ts";
-import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
+import { FakeEnconvoHost, ownerWords } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
     FakeMultiZalo,
@@ -688,7 +688,7 @@ test("Maintenance keeps durable intake without agent or sends across restart and
             enconvo,
         });
         host.agentAnswerOverride = (_token, params) => {
-            const message = String(params.message ?? "");
+            const message = ownerWords(params.message);
             if (message === "first uncertain") return longAnswer;
             return `reply:${message}`;
         };
@@ -895,7 +895,7 @@ test("new resets generation during active work, holds older work, keeps the orig
             fake,
             enconvo,
         });
-        host.agentAnswerOverride = (_token, params) => `answer:${String(params.message ?? "")}`;
+        host.agentAnswerOverride = (_token, params) => `answer:${ownerWords(params.message)}`;
         let releaseGate: (() => void) | null = null;
         host.agentCallGate = new Promise<void>((resolve) => {
             releaseGate = resolve;

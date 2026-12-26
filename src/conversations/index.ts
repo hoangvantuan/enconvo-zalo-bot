@@ -1,4 +1,5 @@
 export {
+    CHAT_REPLY_NOTE, REPLY_UNAVAILABLE_NOTICE,
     ConversationService,
     type ConversationServiceOptions,
 } from "./service.ts";
