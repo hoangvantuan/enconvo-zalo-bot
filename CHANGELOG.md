@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
 ### Fixed
 
 - Zalo now gets only the final answer of a turn: what the Agent says between tool calls is no longer sent, and the Agent is told on every message that its reply is read in a Zalo chat, possibly by students: say only the result, ask briefly when someone must decide, state plainly what failed, and leave out progress and status report blocks. When the final reply cannot be identified in the chat's history, Zalo gets a short notice instead and the reply stays readable in Enconvo; the task is not run again.
