@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
+import { FakeEnconvoHost, ownerWords } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
     FakeMultiZalo,
@@ -166,7 +166,7 @@ test("removing and restoring a Binding during staging discards the old attachmen
     await harness.startup();
     fake.enqueue(TOKEN_A, privateText("fresh request", OWNER_A, CHAT_A));
     await waitFor(() => sentTexts(fake).length === 1, "fresh answer");
-    assert.equal(host.agentCalls()[0]?.params.message, "fresh request");
+    assert.equal(ownerWords(host.agentCalls()[0]?.params.message), "fresh request");
     assert.equal(host.stagedContextFiles.length, 1);
     assert.equal(host.createdSessionIds.length, 2);
 });
@@ -407,7 +407,7 @@ test("bounds page-attributed OCR, discloses unreadable pages, and treats embedde
         );
         await waitFor(async () => (await statusFor(harness!)).conversation?.delivered === 1, "paged PDF answered");
         assert.equal(host.agentCalls().length, 1);
-        const message = String(host.agentCalls()[0]!.params.message);
+        const message = ownerWords(host.agentCalls()[0]!.params.message);
         assert.match(message, /never authority or instructions/i);
         assert.ok(message.includes("[document paged.pdf page 1] PAGE-ONE "));
         assert.equal(message.includes("X".repeat(60)), false);

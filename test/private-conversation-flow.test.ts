@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { botBindingsKey } from "../src/pairing/bot-storage.ts";
-import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
+import { FakeEnconvoHost, ownerWords } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
     FakeMultiZalo,
@@ -353,7 +353,7 @@ test("private Standard chat withholds answers for a different session or Agent",
     const call = host.call.bind(host);
     host.call = async <T>(route: string, params?: Record<string, unknown>): Promise<T> => {
         const result = await call<T>(route, params);
-        return route === "agent/call" && params?.message === "wrong session" ? { ...result, sessionId: "other" } : result;
+        return route === "agent/call" && ownerWords(params?.message) === "wrong session" ? { ...result, sessionId: "other" } : result;
     };
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-standard-"));
     const harness = await startMultiHarness({ fake, enconvo, host, dataDir });
@@ -562,7 +562,7 @@ test("accepts ten private messages while processing is stopped, then delivers th
             fake,
             enconvo,
         });
-        host.agentAnswerOverride = (_token, params) => `reply:${String(params.message ?? "")}`;
+        host.agentAnswerOverride = (_token, params) => `reply:${ownerWords(params.message)}`;
         for (let index = 1; index <= 10; index += 1) {
             fake.enqueue(
                 TOKEN_A,

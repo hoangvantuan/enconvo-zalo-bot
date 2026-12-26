@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { FakeEnconvoHost, type FakeProject } from "./compatibility/fake-enconvo-host.ts";
+import { FakeEnconvoHost, ownerWords, type FakeProject } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
     FakeMultiZalo,
@@ -41,10 +41,13 @@ class ScriptedHost extends FakeEnconvoHost {
             route === "agent/call/read" ||
             route === "agent/call/stop"
         ) {
+            // Scripts match on the owner's words, without the Zalo reply note.
+            if (route === "agent/call") params = { ...params, message: ownerWords(params.message) };
             this.calls.push({ route, params: structuredClone(params) });
             if (!this.script) throw new Error("script missing");
             const result = await this.script(route, params, this);
             if (result === undefined) throw new Error(`unscripted route ${route}`);
+            this.noteAnswer(route, params, result);
             return structuredClone(result);
         }
         return super.call(route, params);

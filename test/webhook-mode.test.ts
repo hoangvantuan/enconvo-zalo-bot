@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { FakeEnconvoHost } from "./compatibility/fake-enconvo-host.ts";
+import { FakeEnconvoHost, ownerWords } from "./compatibility/fake-enconvo-host.ts";
 import {
     FakeEnconvoNative,
     FakeMultiZalo,
@@ -674,7 +674,7 @@ test("two bots keep separate webhook secrets, URLs, owners and replies without c
             chatId: CHAT_B,
             projectId: "proj-beta",
         });
-        host.agentAnswerOverride = (_token, params) => `answer:${String(params.message ?? "")}`;
+        host.agentAnswerOverride = (_token, params) => `answer:${ownerWords(params.message)}`;
 
         const crossAtoB = await harness.webhook(
             webhookRequest({

@@ -6,6 +6,7 @@
  * flags. Tests inject it as the public host boundary.
  */
 
+import { CHAT_REPLY_NOTE } from "../../src/conversations/service.ts";
 import { createHash } from "node:crypto";
 
 export interface FakeProject {
@@ -84,6 +85,11 @@ const DEFAULT_PREFERENCE_DEFINITIONS: Array<Record<string, any>> = [
     { name: "force_use_kb", type: "checkbox", title: "Read them before every reply", default: false },
     { name: "kb_web_on_miss", type: "checkbox", title: "Search the web when they don’t have it", default: true },
 ];
+
+/** The message without the Zalo reply note the plugin appends to it. */
+export function ownerWords(message: unknown): string {
+    return String(message ?? "").replace(`\n\n${CHAT_REPLY_NOTE}`, "");
+}
 
 export class FakeEnconvoHost {
     calls: RecordedHostCall[] = [];
@@ -220,7 +226,22 @@ export class FakeEnconvoHost {
         return { readable: false, reason: "fake_unreadable" };
     }
 
+    /** The answer each chat's latest turn gave, served back as that turn's history. */
+    latestAnswers = new Map<string, string>();
+
     async call(route: string, params: Record<string, any> = {}): Promise<unknown> {
+        const response: any = await this.dispatch(route, params);
+        this.noteAnswer(route, params, response);
+        return response;
+    }
+
+    noteAnswer(route: string, params: Record<string, any>, response: any): void {
+        if (/^agent\/call(\/answer|\/read)?$/.test(route) && typeof response?.answer === "string") {
+            this.latestAnswers.set(String(params.sessionId ?? response.sessionId), response.answer);
+        }
+    }
+
+    private async dispatch(route: string, params: Record<string, any>): Promise<unknown> {
         const safeParams = structuredClone(params ?? {});
         this.calls.push({ route, params: safeParams });
 
@@ -366,7 +387,7 @@ export class FakeEnconvoHost {
                 if (this.agentCallOverride) {
                     return structuredClone(this.agentCallOverride(safeParams, session));
                 }
-                const message = String(params.message ?? "");
+                const message = ownerWords(params.message);
                 const codePattern = /ZB-(?:COMPAT|RESUME)-[A-Za-z0-9-]+/;
                 const messageCode = codePattern.exec(message)?.[0] ?? null;
                 const historyCode =
@@ -403,6 +424,17 @@ export class FakeEnconvoHost {
                 if (this.agentQuestionOverride !== undefined) response.question = this.agentQuestionOverride;
                 if (this.agentErrorOverride !== undefined) response.error = this.agentErrorOverride;
                 return response;
+            }
+
+            case "message_manager/get_messages": {
+                const answer = this.latestAnswers.get(String(params.sessionId ?? ""));
+                return {
+                    messages: answer === undefined ? [] : [
+                        { role: "user", content: [{ type: "text", text: "the request" }] },
+                        { role: "assistant", content: [{ type: "text", text: answer }] },
+                    ],
+                    pagination: { hasNextPage: false },
+                };
             }
 
             default:
